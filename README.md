@@ -1,6 +1,6 @@
 # Flotilla
 
-A fault-tolerant, sharded key-value store in Go. Each replica group agrees on every write with a from-scratch implementation of Raft, and keys are spread across groups by a shard controller. The full spec is in [docs/SPEC.md](docs/SPEC.md); the day-by-day plan is in [docs/ROADMAP.md](docs/ROADMAP.md).
+A fault-tolerant, sharded key-value store in Go. Each replica group agrees on every write with a from-scratch implementation of Raft, and keys are spread across groups by a shard controller. The full spec is in [docs/SPEC.md](docs/SPEC.md); the step-by-step plan is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## What works today
 
