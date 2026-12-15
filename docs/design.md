@@ -13,3 +13,19 @@ Raft bugs show up when messages are lost, late or out of order, and they are har
 **Reordering comes from delay.** Each delivered message gets a random delay up to `MaxDelay`, so concurrent calls finish in a shuffled order. That covers reordering without a separate mechanism.
 
 **Request and reply fail separately.** A lost reply means the handler ran but the caller never heard back. That is the case that makes duplicate detection in the KV service necessary, so the network has to produce it.
+
+**Partitions are groups, not a list of cut links.** `Partition([]int{0, 1, 2}, []int{3, 4})` says who can talk to whom in one call, which is how test scenarios are described ("isolate the leader with one follower"). A node left out of every group ends up alone. `Heal` removes the partition but leaves disconnected or crashed nodes as they were, so the two kinds of fault can be combined.
+
+**A crash throws away replies, not just future calls.** Each node has a generation number that goes up on every crash and restart. A call remembers the generation it was sent to, and if that changes before the reply leaves, the reply is dropped. Without this, a request that was being handled at the moment of a crash could still "succeed", which a real dead process could never do.
+
+## Raft state (`raft/`)
+
+**Field names follow Figure 2 of the Raft paper.** `currentTerm`, `votedFor`, `log`, and the RPC fields `PrevLogIndex`, `LeaderCommit` and so on match the paper, so each handler can be checked against it line by line.
+
+**A sentinel entry at log index 0.** The log starts with a dummy entry of term 0. Log index i is then `log[i]`, and "the entry before the first real one" always exists, which removes special cases from the AppendEntries consistency check. When snapshots arrive, the sentinel will hold the term of the last entry the snapshot covers.
+
+**Conflict fields are in the reply from the start.** `AppendEntriesReply` carries `ConflictTerm` and `ConflictIndex` so the leader can skip back a whole term per round trip after a mismatch. Backing up one entry at a time is correct but can take thousands of round trips after a long partition.
+
+**One `Save` for state and snapshot.** The persister writes the Raft state and the snapshot together. Saving them separately leaves a window where a crash pairs a new snapshot with an old log, or the reverse, and the peer restarts with entries it cannot account for.
+
+**Encoding with `encoding/gob`.** Commands are stored as `any`, and gob can encode interface values once the service registers its command types. It is the simplest option that needs no schema; the gRPC transport later uses Protocol Buffers for messages on the wire, which is a separate concern from what goes on disk.

@@ -4,9 +4,10 @@ A fault-tolerant, sharded key-value store in Go. Each replica group agrees on ev
 
 ## What works today
 
-- `labnet/`: a simulated RPC network for tests. Nodes register a handler; calls can be dropped or delayed, nodes can be disconnected and reconnected, and every fault is reproducible from a seed.
+- `labnet/`: a simulated RPC network for tests. Calls can be dropped or delayed; nodes can be disconnected, split into partitions, crashed and restarted; and every fault is reproducible from a seed.
+- `raft/`: the peer's state (role, term, vote, log), the three RPC message types, and a `Persister` interface with an in-memory version. State survives a simulated crash and restart. Elections and replication come next.
 
-Raft, the KV service and sharding are not written yet.
+The KV service and sharding are not written yet.
 
 ## Running the tests
 
@@ -19,7 +20,7 @@ golangci-lint run ./...   # optional locally; CI runs it on every push
 
 ## Progress
 
-- [ ] 1. Foundations: repo layout, CI, simulated test network, Raft state and RPC types
+- [x] 1. Foundations: repo layout, CI, simulated test network, Raft state and RPC types
 - [ ] 2. Leader election
 - [ ] 3. Log replication
 - [ ] 4. Persistence and snapshots

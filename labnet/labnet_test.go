@@ -144,3 +144,112 @@ func TestConcurrentCallsAreSafe(t *testing.T) {
 		t.Fatalf("Calls() = %d, want 250", got)
 	}
 }
+
+func TestPartitionSplitsGroups(t *testing.T) {
+	n := New(Config{Reliable: true})
+	for id := 1; id <= 5; id++ {
+		n.AddNode(id, echo)
+	}
+	n.Partition([]int{1, 2, 3}, []int{4})
+	cases := []struct {
+		from, to int
+		want     bool
+	}{
+		{1, 2, true}, {3, 1, true}, // same majority group
+		{1, 4, false}, {4, 2, false}, // across groups
+		{5, 1, false}, {4, 5, false}, // 5 was left out, so it is alone
+	}
+	for _, c := range cases {
+		if _, ok := n.Call(c.from, c.to, "Echo", 0); ok != c.want {
+			t.Errorf("Call(%d, %d) ok = %v, want %v", c.from, c.to, ok, c.want)
+		}
+	}
+	n.Heal()
+	if _, ok := n.Call(1, 4, "Echo", 0); !ok {
+		t.Fatal("call across old partition failed after Heal")
+	}
+}
+
+func TestPartitionReplacesPrevious(t *testing.T) {
+	n := New(Config{Reliable: true})
+	for id := 1; id <= 3; id++ {
+		n.AddNode(id, echo)
+	}
+	n.Partition([]int{1}, []int{2, 3})
+	n.Partition([]int{1, 2}, []int{3})
+	if _, ok := n.Call(1, 2, "Echo", 0); !ok {
+		t.Fatal("1 and 2 should share a group now")
+	}
+	if _, ok := n.Call(2, 3, "Echo", 0); ok {
+		t.Fatal("2 and 3 should be split now")
+	}
+}
+
+func TestHealKeepsDisconnectedNodesOut(t *testing.T) {
+	n := New(Config{Reliable: true})
+	n.AddNode(1, echo)
+	n.AddNode(2, echo)
+	n.Disconnect(2)
+	n.Partition([]int{1, 2})
+	n.Heal()
+	if _, ok := n.Call(1, 2, "Echo", 0); ok {
+		t.Fatal("Heal reconnected a disconnected node")
+	}
+}
+
+func TestCrashAndRestart(t *testing.T) {
+	n := New(Config{Reliable: true})
+	n.AddNode(1, echo)
+	n.AddNode(2, func(string, any) (any, bool) { return "old", true })
+	n.Crash(2)
+	if _, ok := n.Call(1, 2, "X", nil); ok {
+		t.Fatal("call to crashed node succeeded")
+	}
+	if _, ok := n.Call(2, 1, "X", nil); ok {
+		t.Fatal("call from crashed node succeeded")
+	}
+	n.Restart(2, func(string, any) (any, bool) { return "new", true })
+	reply, ok := n.Call(1, 2, "X", nil)
+	if !ok || reply != "new" {
+		t.Fatalf("after restart got (%v, %v), want (new, true)", reply, ok)
+	}
+}
+
+func TestReplyFromCrashedInstanceIsDropped(t *testing.T) {
+	n := New(Config{Reliable: true})
+	n.AddNode(1, echo)
+	entered, release := make(chan struct{}), make(chan struct{})
+	n.AddNode(2, func(string, any) (any, bool) {
+		close(entered)
+		<-release
+		return "stale", true
+	})
+	done := make(chan bool)
+	go func() {
+		_, ok := n.Call(1, 2, "Slow", nil)
+		done <- ok
+	}()
+	<-entered
+	n.Crash(2)
+	n.Restart(2, echo) // the new instance must not resurrect the old reply
+	close(release)
+	if ok := <-done; ok {
+		t.Fatal("reply from the crashed instance was delivered")
+	}
+}
+
+func TestRestartKeepsDisconnection(t *testing.T) {
+	n := New(Config{Reliable: true})
+	n.AddNode(1, echo)
+	n.AddNode(2, echo)
+	n.Disconnect(2)
+	n.Crash(2)
+	n.Restart(2, echo)
+	if _, ok := n.Call(1, 2, "Echo", 0); ok {
+		t.Fatal("restart reconnected a disconnected node")
+	}
+	n.Connect(2)
+	if _, ok := n.Call(1, 2, "Echo", 0); !ok {
+		t.Fatal("call failed after reconnecting restarted node")
+	}
+}
