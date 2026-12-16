@@ -8,7 +8,10 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // Role is the part a peer currently plays.
@@ -55,15 +58,49 @@ type ApplyMsg struct {
 // noVote is votedFor's value when this peer has not voted in currentTerm.
 const noVote = -1
 
+// Transport sends an RPC to another peer and waits for the reply. ok is
+// false when the call or its reply was lost, which Raft treats like any other
+// failed RPC: it tries again later. labnet provides one for tests; the gRPC
+// transport provides one for real clusters.
+type Transport interface {
+	Call(to int, method string, args any) (reply any, ok bool)
+}
+
+// Options holds the timing knobs. Election timeouts are drawn uniformly from
+// [ElectionTimeoutMin, ElectionTimeoutMax) each time the timer is reset.
+type Options struct {
+	ElectionTimeoutMin time.Duration
+	ElectionTimeoutMax time.Duration
+	// TickInterval is how often the background loop checks the timer.
+	TickInterval time.Duration
+	// Seed makes each peer's sequence of random timeouts repeatable.
+	Seed int64
+}
+
+// DefaultOptions suits a real network with a few milliseconds of latency.
+func DefaultOptions() Options {
+	return Options{
+		ElectionTimeoutMin: 300 * time.Millisecond,
+		ElectionTimeoutMax: 600 * time.Millisecond,
+		TickInterval:       10 * time.Millisecond,
+	}
+}
+
 // Raft is one peer. Peers are numbered 0..peers-1 and me is this one's
 // number. Every field below mu is guarded by mu.
 type Raft struct {
+	dead      atomic.Bool
+	transport Transport
+	opts      Options
+
 	mu        sync.Mutex
 	me        int
 	peers     int
 	persister Persister
+	rng       *rand.Rand
 
-	role Role
+	role             Role
+	electionDeadline time.Time
 
 	// Persistent state, saved before replying to any RPC.
 	currentTerm int
@@ -91,15 +128,47 @@ func New(me, peers int, p Persister) (*Raft, error) {
 		me:        me,
 		peers:     peers,
 		persister: p,
+		opts:      DefaultOptions(),
 		role:      Follower,
 		votedFor:  noVote,
 		log:       []LogEntry{{Term: 0}},
 	}
+	rf.rng = rand.New(rand.NewPCG(0, uint64(me)+1))
 	if err := rf.readPersist(p.ReadRaftState()); err != nil {
 		return nil, err
 	}
 	return rf, nil
 }
+
+// Make builds a peer with New and starts its background loop, which runs
+// elections. Call Kill to stop it.
+func Make(me, peers int, t Transport, p Persister, opts Options) (*Raft, error) {
+	if opts.ElectionTimeoutMin <= 0 || opts.ElectionTimeoutMax <= opts.ElectionTimeoutMin {
+		return nil, fmt.Errorf("raft: bad election timeout range [%v, %v)",
+			opts.ElectionTimeoutMin, opts.ElectionTimeoutMax)
+	}
+	if opts.TickInterval <= 0 {
+		return nil, fmt.Errorf("raft: TickInterval must be positive")
+	}
+	rf, err := New(me, peers, p)
+	if err != nil {
+		return nil, err
+	}
+	rf.transport = t
+	rf.opts = opts
+	rf.rng = rand.New(rand.NewPCG(uint64(opts.Seed), uint64(me)+1))
+	rf.mu.Lock()
+	rf.resetElectionTimer()
+	rf.mu.Unlock()
+	go rf.ticker()
+	return rf, nil
+}
+
+// Kill stops the peer's background work. A killed peer answers no RPCs. Its
+// persisted state stays, so a test can restart it with Make.
+func (rf *Raft) Kill() { rf.dead.Store(true) }
+
+func (rf *Raft) killed() bool { return rf.dead.Load() }
 
 // GetState returns the current term and whether this peer thinks it leads.
 func (rf *Raft) GetState() (term int, isLeader bool) {

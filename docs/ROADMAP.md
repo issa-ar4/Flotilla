@@ -6,7 +6,7 @@ Milestones from docs/SPEC.md split into 26 steps, each sized for one run. A run 
 
 - [x] Step 1 · M1 · Go module, CI (lint + `go test -race`), README, design notes, and the core of `labnet`: seeded simulated RPC network with drop and delay
 - [x] Step 2 · M1 · `labnet`: partitions between node groups, node crash and restart; Raft state struct, Persister interface and RPC message types
-- [ ] Step 3 · M2 · RequestVote handler, randomized election timeouts, candidate and leader transitions; first-election test
+- [x] Step 3 · M2 · RequestVote handler, randomized election timeouts, candidate and leader transitions; first-election test
 - [ ] Step 4 · M2 · Heartbeats; tests for re-election after leader failure and no two leaders in one term under partitions
 - [ ] Step 5 · M3 · AppendEntries with the consistency check, leader replication loop and `Start(command)`
 - [ ] Step 6 · M3 · Commit index advance (current-term entries only) and the apply channel; basic agreement tests

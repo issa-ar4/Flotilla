@@ -29,3 +29,15 @@ Raft bugs show up when messages are lost, late or out of order, and they are har
 **One `Save` for state and snapshot.** The persister writes the Raft state and the snapshot together. Saving them separately leaves a window where a crash pairs a new snapshot with an old log, or the reverse, and the peer restarts with entries it cannot account for.
 
 **Encoding with `encoding/gob`.** Commands are stored as `any`, and gob can encode interface values once the service registers its command types. It is the simplest option that needs no schema; the gRPC transport later uses Protocol Buffers for messages on the wire, which is a separate concern from what goes on disk.
+
+## Elections (`raft/election.go`)
+
+Each peer runs one background loop that wakes every `TickInterval` and checks a deadline. Followers and candidates whose deadline has passed start an election: bump the term, vote for themselves, save that to the persister, and send RequestVote to every other peer in parallel. A candidate that collects a majority becomes leader. A reply carrying a higher term turns it back into a follower.
+
+The deadline is redrawn uniformly from `[ElectionTimeoutMin, ElectionTimeoutMax)` whenever a peer starts an election or grants a vote. The spread is what breaks ties: if two peers time out together and split the vote, they almost never pick the same timeout again. Each peer draws from its own PCG source seeded from `Options.Seed` and its number, so a run's timeouts can be replayed.
+
+A vote is persisted before the reply leaves. Otherwise a peer could grant a vote, crash, come back with no record of it, and vote for someone else in the same term. If the save fails, the handler reports the RPC as lost rather than answer with a vote it can't stand behind.
+
+The log check follows section 5.4.1 of the paper: compare the last entries' terms, and only on a tie compare lengths. That keeps a peer missing committed entries from winning.
+
+Leaders don't send heartbeats yet, so followers keep timing out and leadership moves around. The tests check what must hold even so: a leader appears, no term ever has two, and a minority partition never elects one.
