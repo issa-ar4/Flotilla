@@ -6,7 +6,8 @@ A fault-tolerant, sharded key-value store in Go. Each replica group agrees on ev
 
 - `labnet/`: a simulated RPC network for tests. Calls can be dropped or delayed; nodes can be disconnected, split into partitions, crashed and restarted; and every fault is reproducible from a seed.
 - `raft/`: the peer's state (role, term, vote, log), the three RPC message types, and a `Persister` interface with an in-memory version. State survives a simulated crash and restart.
-- Leader election: peers time out after a random interval, ask for votes, and the first to win a majority leads. A peer votes once per term and only for a candidate whose log is at least as up to date as its own. Heartbeats and replication come next.
+- Leader election: peers time out after a random interval, ask for votes, and the first to win a majority leads. A peer votes once per term and only for a candidate whose log is at least as up to date as its own.
+- Heartbeats: the leader sends empty AppendEntries every 100ms to hold its term. When the leader fails or is cut off, the rest elect a new one in a later term, and a stale leader steps down as soon as it hears a newer term. Tests split the cluster at random and check that no two peers ever lead the same term. Log replication comes next.
 
 The KV service and sharding are not written yet.
 
@@ -22,7 +23,7 @@ golangci-lint run ./...   # optional locally; CI runs it on every push
 ## Progress
 
 - [x] 1. Foundations: repo layout, CI, simulated test network, Raft state and RPC types
-- [ ] 2. Leader election
+- [x] 2. Leader election
 - [ ] 3. Log replication
 - [ ] 4. Persistence and snapshots
 - [ ] 5. KV service with linearizability tests and read-index reads

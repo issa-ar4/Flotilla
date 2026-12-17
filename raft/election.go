@@ -18,6 +18,13 @@ func (rf *Raft) HandleRPC(method string, args any) (reply any, ok bool) {
 		}
 		r, err := rf.RequestVote(a)
 		return r, err == nil
+	case MethodAppendEntries:
+		a, isAppend := args.(AppendEntriesArgs)
+		if !isAppend {
+			return nil, false
+		}
+		r, err := rf.AppendEntries(a)
+		return r, err == nil
 	}
 	return nil, false
 }
@@ -87,12 +94,17 @@ func (rf *Raft) resetElectionTimer() {
 }
 
 // ticker is the background loop. Followers and candidates whose timer runs
-// out start an election; leaders never time out.
+// out start an election; leaders never time out, and instead send a
+// heartbeat every HeartbeatInterval.
 func (rf *Raft) ticker() {
 	for !rf.killed() {
 		time.Sleep(rf.opts.TickInterval)
 		rf.mu.Lock()
-		if rf.role != Leader && time.Now().After(rf.electionDeadline) {
+		now := time.Now()
+		switch {
+		case rf.role == Leader && !now.Before(rf.nextHeartbeat):
+			rf.sendHeartbeats()
+		case rf.role != Leader && now.After(rf.electionDeadline):
 			rf.startElection()
 		}
 		rf.mu.Unlock()
@@ -159,8 +171,10 @@ func (rf *Raft) askForVote(peer int, args RequestVoteArgs, votes *int) {
 	}
 }
 
-// becomeLeader takes over in the current term. Callers hold mu. Heartbeats
-// and log replication start from here in the next steps.
+// becomeLeader takes over in the current term and announces it at once, so
+// the other candidates of this term stand down before their timers fire.
+// Callers hold mu.
 func (rf *Raft) becomeLeader() {
 	rf.role = Leader
+	rf.sendHeartbeats()
 }

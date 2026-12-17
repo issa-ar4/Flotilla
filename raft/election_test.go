@@ -12,6 +12,7 @@ func testOptions() Options {
 	return Options{
 		ElectionTimeoutMin: 150 * time.Millisecond,
 		ElectionTimeoutMax: 300 * time.Millisecond,
+		HeartbeatInterval:  50 * time.Millisecond,
 		TickInterval:       5 * time.Millisecond,
 		Seed:               1,
 	}
@@ -97,18 +98,42 @@ func (c *cluster) leaders() map[int][]int {
 	return byTerm
 }
 
-// waitForLeader polls until some peer is leader and returns it.
-func (c *cluster) waitForLeader(timeout time.Duration) int {
+// waitForLeader polls until some peer is leader and returns it. With peers
+// given, only those count, and the one leading the newest term wins; a
+// peer cut off from the rest can still believe it leads an older term.
+func (c *cluster) waitForLeader(timeout time.Duration, among ...int) int {
 	c.t.Helper()
+	if len(among) == 0 {
+		for i := 0; i < c.n; i++ {
+			among = append(among, i)
+		}
+	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		for _, ids := range c.leaders() {
-			return ids[0]
+		best, bestTerm := -1, -1
+		for term, ids := range c.leaders() {
+			for _, id := range ids {
+				if contains(among, id) && term > bestTerm {
+					best, bestTerm = id, term
+				}
+			}
+		}
+		if best >= 0 {
+			return best
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	c.t.Fatalf("no leader elected within %v", timeout)
+	c.t.Fatalf("no leader among %v within %v", among, timeout)
 	return -1
+}
+
+func contains(ids []int, id int) bool {
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+	return false
 }
 
 // watch samples the cluster for d and returns every peer seen leading.
@@ -129,8 +154,6 @@ func TestInitialElection(t *testing.T) {
 	c := newCluster(t, 3, labnet.Config{Reliable: true})
 	c.start()
 	c.waitForLeader(2 * time.Second)
-	// Without heartbeats leadership may move, but never to two peers in
-	// the same term.
 	c.watch(time.Second)
 }
 
@@ -212,7 +235,9 @@ func TestMakeRejectsBadOptions(t *testing.T) {
 	bad := []Options{
 		{ElectionTimeoutMin: 0, ElectionTimeoutMax: time.Second, TickInterval: time.Millisecond},
 		{ElectionTimeoutMin: time.Second, ElectionTimeoutMax: time.Second, TickInterval: time.Millisecond},
-		{ElectionTimeoutMin: time.Millisecond, ElectionTimeoutMax: time.Second},
+		{ElectionTimeoutMin: time.Millisecond, ElectionTimeoutMax: time.Second, HeartbeatInterval: time.Microsecond},
+		{ElectionTimeoutMin: time.Second, ElectionTimeoutMax: 2 * time.Second, TickInterval: time.Millisecond},
+		{ElectionTimeoutMin: time.Second, ElectionTimeoutMax: 2 * time.Second, TickInterval: time.Millisecond, HeartbeatInterval: time.Second},
 	}
 	for i, opts := range bad {
 		if _, err := Make(0, 1, nil, NewMemPersister(), opts); err == nil {

@@ -71,7 +71,11 @@ type Transport interface {
 type Options struct {
 	ElectionTimeoutMin time.Duration
 	ElectionTimeoutMax time.Duration
-	// TickInterval is how often the background loop checks the timer.
+	// HeartbeatInterval is how often a leader tells followers it is alive.
+	// It must be well under ElectionTimeoutMin, or followers time out
+	// between heartbeats and depose a healthy leader.
+	HeartbeatInterval time.Duration
+	// TickInterval is how often the background loop checks the timers.
 	TickInterval time.Duration
 	// Seed makes each peer's sequence of random timeouts repeatable.
 	Seed int64
@@ -82,6 +86,7 @@ func DefaultOptions() Options {
 	return Options{
 		ElectionTimeoutMin: 300 * time.Millisecond,
 		ElectionTimeoutMax: 600 * time.Millisecond,
+		HeartbeatInterval:  100 * time.Millisecond,
 		TickInterval:       10 * time.Millisecond,
 	}
 }
@@ -101,6 +106,7 @@ type Raft struct {
 
 	role             Role
 	electionDeadline time.Time
+	nextHeartbeat    time.Time
 
 	// Persistent state, saved before replying to any RPC.
 	currentTerm int
@@ -141,7 +147,7 @@ func New(me, peers int, p Persister) (*Raft, error) {
 }
 
 // Make builds a peer with New and starts its background loop, which runs
-// elections. Call Kill to stop it.
+// elections and sends heartbeats. Call Kill to stop it.
 func Make(me, peers int, t Transport, p Persister, opts Options) (*Raft, error) {
 	if opts.ElectionTimeoutMin <= 0 || opts.ElectionTimeoutMax <= opts.ElectionTimeoutMin {
 		return nil, fmt.Errorf("raft: bad election timeout range [%v, %v)",
@@ -149,6 +155,10 @@ func Make(me, peers int, t Transport, p Persister, opts Options) (*Raft, error) 
 	}
 	if opts.TickInterval <= 0 {
 		return nil, fmt.Errorf("raft: TickInterval must be positive")
+	}
+	if opts.HeartbeatInterval <= 0 || opts.HeartbeatInterval >= opts.ElectionTimeoutMin {
+		return nil, fmt.Errorf("raft: HeartbeatInterval %v must be positive and below ElectionTimeoutMin %v",
+			opts.HeartbeatInterval, opts.ElectionTimeoutMin)
 	}
 	rf, err := New(me, peers, p)
 	if err != nil {
