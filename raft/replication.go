@@ -1,0 +1,199 @@
+package raft
+
+import "time"
+
+// Start asks Raft to add command to the log. On the leader it appends the
+// entry, saves it and starts sending it to followers at once, then returns
+// the index the command will have if it commits, the current term and true.
+// On any other peer it does nothing and returns false. Start never waits for
+// the command to commit; whether it does is reported on the apply channel.
+func (rf *Raft) Start(command any) (index, term int, isLeader bool) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if rf.role != Leader || rf.killed() {
+		return -1, rf.currentTerm, false
+	}
+	rf.log = append(rf.log, LogEntry{Term: rf.currentTerm, Command: command})
+	if err := rf.persist(); err != nil {
+		// An entry that isn't on disk can't be promised to anyone.
+		rf.log = rf.log[:len(rf.log)-1]
+		return -1, rf.currentTerm, false
+	}
+	index = rf.lastLogIndex()
+	rf.matchIndex[rf.me] = index
+	rf.replicate()
+	return index, rf.currentTerm, true
+}
+
+// AppendEntries is the receiver side of the AppendEntries RPC (Figure 2 of
+// the Raft paper). An empty call is a heartbeat; either way the follower
+// first checks that its log agrees with the leader's up to PrevLogIndex.
+func (rf *Raft) AppendEntries(args AppendEntriesArgs) (AppendEntriesReply, error) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	if args.Term < rf.currentTerm {
+		// A deposed leader from an older term. The reply's term tells it to
+		// step down.
+		return AppendEntriesReply{Term: rf.currentTerm}, nil
+	}
+	changed := false
+	if args.Term > rf.currentTerm {
+		rf.becomeFollower(args.Term)
+		changed = true
+	}
+	// Same term: there is a legitimate leader, so a candidate in this term
+	// has lost. Its vote stays recorded, since it was cast in this term.
+	rf.role = Follower
+	rf.resetElectionTimer()
+
+	reply := AppendEntriesReply{Term: rf.currentTerm}
+	switch {
+	case args.PrevLogIndex > rf.lastLogIndex():
+		// The follower is missing entries before the new ones.
+		reply.ConflictTerm = -1
+		reply.ConflictIndex = len(rf.log)
+	case rf.log[args.PrevLogIndex].Term != args.PrevLogTerm:
+		// The follower has a different entry there. Point the leader at the
+		// start of that term so it can skip the whole term in one go.
+		reply.ConflictTerm = rf.log[args.PrevLogIndex].Term
+		reply.ConflictIndex = rf.firstIndexOfTerm(args.PrevLogIndex)
+	default:
+		reply.Success = true
+		if rf.appendNew(args.PrevLogIndex, args.Entries) {
+			changed = true
+		}
+	}
+	if changed {
+		if err := rf.persist(); err != nil {
+			return AppendEntriesReply{}, err
+		}
+	}
+	return reply, nil
+}
+
+// appendNew merges entries that follow prev into the log. An existing entry
+// that conflicts with a new one (same index, different term) is deleted along
+// with everything after it. Entries that already match are left alone, so a
+// delayed copy of an older AppendEntries can't cut off entries that arrived
+// after it. Reports whether the log changed. Callers hold mu.
+func (rf *Raft) appendNew(prev int, entries []LogEntry) bool {
+	for i, entry := range entries {
+		index := prev + 1 + i
+		if index <= rf.lastLogIndex() {
+			if rf.log[index].Term == entry.Term {
+				continue
+			}
+			rf.log = rf.log[:index]
+		}
+		rf.log = append(rf.log, entries[i:]...)
+		return true
+	}
+	return false
+}
+
+// firstIndexOfTerm walks back from index to the first entry with the same
+// term. Callers hold mu.
+func (rf *Raft) firstIndexOfTerm(index int) int {
+	term := rf.log[index].Term
+	for index > 1 && rf.log[index-1].Term == term {
+		index--
+	}
+	return index
+}
+
+// initLeaderState resets the leader's view of each follower: assume they are
+// up to date (nextIndex just past our log) and that nothing is known to match
+// yet. The first failed consistency check walks nextIndex back. Callers hold
+// mu.
+func (rf *Raft) initLeaderState() {
+	rf.nextIndex = make([]int, rf.peers)
+	rf.matchIndex = make([]int, rf.peers)
+	for peer := range rf.nextIndex {
+		rf.nextIndex[peer] = rf.lastLogIndex() + 1
+	}
+	rf.matchIndex[rf.me] = rf.lastLogIndex()
+}
+
+// replicate sends every other peer the entries it is missing, or an empty
+// heartbeat if it has them all, and schedules the next round. Callers hold mu
+// and must be leader.
+func (rf *Raft) replicate() {
+	rf.nextHeartbeat = time.Now().Add(rf.opts.HeartbeatInterval)
+	for peer := 0; peer < rf.peers; peer++ {
+		if peer != rf.me {
+			go rf.sendAppendEntries(peer, rf.appendArgs(peer))
+		}
+	}
+}
+
+// appendArgs builds the AppendEntries for one follower from its nextIndex.
+// The entries are copied, because the leader's log may be cut or extended
+// while the RPC is in flight. Callers hold mu.
+func (rf *Raft) appendArgs(peer int) AppendEntriesArgs {
+	next := rf.nextIndex[peer]
+	return AppendEntriesArgs{
+		Term:         rf.currentTerm,
+		LeaderID:     rf.me,
+		PrevLogIndex: next - 1,
+		PrevLogTerm:  rf.log[next-1].Term,
+		Entries:      append([]LogEntry(nil), rf.log[next:]...),
+	}
+}
+
+// sendAppendEntries delivers one AppendEntries and acts on the reply.
+func (rf *Raft) sendAppendEntries(peer int, args AppendEntriesArgs) {
+	raw, ok := rf.transport.Call(peer, MethodAppendEntries, args)
+	if !ok {
+		return // lost; the next heartbeat round tries again
+	}
+	reply, isReply := raw.(AppendEntriesReply)
+	if !isReply {
+		return
+	}
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if reply.Term > rf.currentTerm {
+		// This peer has been replaced.
+		rf.becomeFollower(reply.Term)
+		rf.resetElectionTimer()
+		_ = rf.persist() // a failed save only means the term is learned again later
+		return
+	}
+	if rf.role != Leader || rf.currentTerm != args.Term {
+		return // a reply to an RPC from a term this peer no longer leads
+	}
+	if reply.Success {
+		if match := args.PrevLogIndex + len(args.Entries); match > rf.matchIndex[peer] {
+			rf.matchIndex[peer] = match
+		}
+		rf.nextIndex[peer] = rf.matchIndex[peer] + 1
+		return
+	}
+	if rf.nextIndex[peer] != args.PrevLogIndex+1 {
+		return // a stale failure; a newer reply has already moved nextIndex
+	}
+	// The logs disagree at or before PrevLogIndex. Back up, never past the
+	// sentinel and always at least one entry, and try again now rather than
+	// waiting a heartbeat interval per step back.
+	rf.nextIndex[peer] = max(1, min(rf.nextIndexAfterConflict(reply), args.PrevLogIndex))
+	go rf.sendAppendEntries(peer, rf.appendArgs(peer))
+}
+
+// nextIndexAfterConflict picks where to resume after a failed consistency
+// check. If the leader has entries from the follower's conflicting term, it
+// resumes just after its own last entry of that term; otherwise it skips the
+// follower's whole term. Callers hold mu.
+func (rf *Raft) nextIndexAfterConflict(reply AppendEntriesReply) int {
+	if reply.ConflictTerm >= 0 {
+		for i := rf.lastLogIndex(); i > 0; i-- {
+			if rf.log[i].Term == reply.ConflictTerm {
+				return i + 1
+			}
+			if rf.log[i].Term < reply.ConflictTerm {
+				break
+			}
+		}
+	}
+	return reply.ConflictIndex
+}

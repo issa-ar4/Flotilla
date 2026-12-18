@@ -42,10 +42,19 @@ The log check follows section 5.4.1 of the paper: compare the last entries' term
 
 Leaders don't send heartbeats yet, so followers keep timing out and leadership moves around. The tests check what must hold even so: a leader appears, no term ever has two, and a minority partition never elects one.
 
-## Heartbeats (`raft/heartbeat.go`)
+## Heartbeats (`raft/replication.go`)
 
-- A new leader sends an empty AppendEntries to every peer at once, then again every `HeartbeatInterval` (100ms by default). `Make` refuses an interval that isn't shorter than the minimum election timeout, since a follower would then time out between two heartbeats.
+- A new leader sends AppendEntries to every peer at once (empty when the peer has every entry), then again every `HeartbeatInterval` (100ms by default). `Make` refuses an interval that isn't shorter than the minimum election timeout, since a follower would then time out between two heartbeats.
 - A follower that accepts a heartbeat resets its election timer. A candidate that gets one from a leader of its own term gives up and follows; it keeps the vote it already cast.
 - A heartbeat from an older term is refused with the current term. A leader that sees a newer term in any reply steps down and saves the new term before anything else.
 - Peers cut off by a partition keep timing out and raising their term. When the partition heals they push the current leader out once and a new election settles it. The tests allow for that one change and then expect the leader to hold. (Pre-vote, which avoids this, is out of scope.)
-- The log check on AppendEntries (matching `PrevLogIndex` and `PrevLogTerm`) is not done yet; it arrives with replication in step 5.
+
+## Log replication (`raft/replication.go`)
+
+- `Start(command)` on the leader appends the entry in its own term, saves it, and sends it out at once without waiting for the next heartbeat. It returns the index the entry will have if it commits. On any other peer it returns `isLeader = false` and changes nothing. Nothing commits yet; that is step 6.
+- The leader keeps `nextIndex` (next entry to send) and `matchIndex` (highest entry known stored) for each follower. A new leader sets every `nextIndex` just past its own log and every `matchIndex` to 0.
+- Each AppendEntries carries the entries from `nextIndex` onward, copied so later changes to the leader's log can't leak into an RPC in flight, plus the index and term of the entry just before them.
+- The follower accepts only if it has an entry at `PrevLogIndex` with term `PrevLogTerm`. Then it walks the new entries and cuts its log at the first one whose term differs. Entries that already match are kept, so a delayed, older AppendEntries can't cut off entries that arrived after it.
+- When the check fails the follower says why. If its log is too short it sends its length (`ConflictTerm = -1`). Otherwise it sends the term it has at `PrevLogIndex` and the first index of that term. The leader then resumes just after its own last entry of that term, or at the follower's first index of it if the leader has none. This skips a whole term per round trip instead of one entry, and the leader retries at once rather than waiting a heartbeat.
+- A failure reply is ignored if `nextIndex` has moved since that RPC was sent, and `nextIndex` never drops below 1 or fails to move back, so retries always make progress.
+- Replies from a term this peer no longer leads are ignored. Any reply with a newer term makes the leader step down, as with heartbeats.

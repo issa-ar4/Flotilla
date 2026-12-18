@@ -103,7 +103,7 @@ func (rf *Raft) ticker() {
 		now := time.Now()
 		switch {
 		case rf.role == Leader && !now.Before(rf.nextHeartbeat):
-			rf.sendHeartbeats()
+			rf.replicate()
 		case rf.role != Leader && now.After(rf.electionDeadline):
 			rf.startElection()
 		}
@@ -176,5 +176,6 @@ func (rf *Raft) askForVote(peer int, args RequestVoteArgs, votes *int) {
 // Callers hold mu.
 func (rf *Raft) becomeLeader() {
 	rf.role = Leader
-	rf.sendHeartbeats()
+	rf.initLeaderState()
+	rf.replicate()
 }

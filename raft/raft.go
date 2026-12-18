@@ -108,6 +108,12 @@ type Raft struct {
 	electionDeadline time.Time
 	nextHeartbeat    time.Time
 
+	// Leader-only state, reset each time this peer wins an election.
+	// nextIndex[p] is the next log index to send peer p; matchIndex[p] is
+	// the highest index known to be stored on p.
+	nextIndex  []int
+	matchIndex []int
+
 	// Persistent state, saved before replying to any RPC.
 	currentTerm int
 	votedFor    int
@@ -147,7 +153,7 @@ func New(me, peers int, p Persister) (*Raft, error) {
 }
 
 // Make builds a peer with New and starts its background loop, which runs
-// elections and sends heartbeats. Call Kill to stop it.
+// elections, heartbeats and log replication. Call Kill to stop it.
 func Make(me, peers int, t Transport, p Persister, opts Options) (*Raft, error) {
 	if opts.ElectionTimeoutMin <= 0 || opts.ElectionTimeoutMax <= opts.ElectionTimeoutMin {
 		return nil, fmt.Errorf("raft: bad election timeout range [%v, %v)",

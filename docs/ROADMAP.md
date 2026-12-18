@@ -8,7 +8,7 @@ Milestones from docs/SPEC.md split into 26 steps, each sized for one run. A run 
 - [x] Step 2 · M1 · `labnet`: partitions between node groups, node crash and restart; Raft state struct, Persister interface and RPC message types
 - [x] Step 3 · M2 · RequestVote handler, randomized election timeouts, candidate and leader transitions; first-election test
 - [x] Step 4 · M2 · Heartbeats; tests for re-election after leader failure and no two leaders in one term under partitions
-- [ ] Step 5 · M3 · AppendEntries with the consistency check, leader replication loop and `Start(command)`
+- [x] Step 5 · M3 · AppendEntries with the consistency check, leader replication loop and `Start(command)`
 - [ ] Step 6 · M3 · Commit index advance (current-term entries only) and the apply channel; basic agreement tests
 - [ ] Step 7 · M3 · Fast backtracking with conflict term and index; agreement tests under crashes, partitions and an unreliable network
 - [ ] Step 8 · M4 · File persister with fsync before replying to RPCs; crash and restart tests
