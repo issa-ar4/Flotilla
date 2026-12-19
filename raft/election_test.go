@@ -35,13 +35,23 @@ type cluster struct {
 	n     int
 	mu    sync.Mutex
 	peers []*Raft
+
+	// applied[i] holds the commands peer i has applied, in order; index k
+	// of the log is applied[i][k-1]. applyErr records the first broken
+	// rule seen on any apply channel. Both are guarded by mu.
+	applied  [][]any
+	applyErr string
+	done     chan struct{}
 }
 
 // newCluster registers n nodes on a fresh network. The peers start only
 // when start is called, so a test can set up partitions first.
 func newCluster(t *testing.T, n int, cfg labnet.Config) *cluster {
 	t.Helper()
-	c := &cluster{t: t, net: labnet.New(cfg), n: n, peers: make([]*Raft, n)}
+	c := &cluster{
+		t: t, net: labnet.New(cfg), n: n, peers: make([]*Raft, n),
+		applied: make([][]any, n), done: make(chan struct{}),
+	}
 	for i := 0; i < n; i++ {
 		c.net.AddNode(i, func(method string, args any) (any, bool) {
 			rf := c.peer(i)
@@ -57,6 +67,12 @@ func newCluster(t *testing.T, n int, cfg labnet.Config) *cluster {
 				rf.Kill()
 			}
 		}
+		close(c.done)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.applyErr != "" {
+			t.Error(c.applyErr)
+		}
 	})
 	return c
 }
@@ -70,7 +86,7 @@ func (c *cluster) peer(i int) *Raft {
 func (c *cluster) start() {
 	c.t.Helper()
 	for i := 0; i < c.n; i++ {
-		rf, err := Make(i, c.n, netTransport{c.net, i}, NewMemPersister(), testOptions())
+		rf, err := Make(i, c.n, netTransport{c.net, i}, NewMemPersister(), c.applyCh(i), testOptions())
 		if err != nil {
 			c.t.Fatal(err)
 		}
@@ -165,7 +181,7 @@ func TestElectionOnUnreliableNetwork(t *testing.T) {
 }
 
 func TestSinglePeerElectsItself(t *testing.T) {
-	rf, err := Make(0, 1, nil, NewMemPersister(), testOptions())
+	rf, err := Make(0, 1, nil, NewMemPersister(), nil, testOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +256,7 @@ func TestMakeRejectsBadOptions(t *testing.T) {
 		{ElectionTimeoutMin: time.Second, ElectionTimeoutMax: 2 * time.Second, TickInterval: time.Millisecond, HeartbeatInterval: time.Second},
 	}
 	for i, opts := range bad {
-		if _, err := Make(0, 1, nil, NewMemPersister(), opts); err == nil {
+		if _, err := Make(0, 1, nil, NewMemPersister(), nil, opts); err == nil {
 			t.Errorf("case %d: Make accepted %+v", i, opts)
 		}
 	}

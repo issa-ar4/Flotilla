@@ -114,6 +114,15 @@ type Raft struct {
 	nextIndex  []int
 	matchIndex []int
 
+	// commitIndex is the highest log index known to be committed, and
+	// lastApplied the highest one sent on the apply channel. Both start at 0
+	// and are not saved: after a restart the peer learns the commit index
+	// from the leader again and re-applies from the start of its log.
+	commitIndex int
+	lastApplied int
+	applyCh     chan<- ApplyMsg
+	applyCond   *sync.Cond // signalled when commitIndex moves or the peer is killed
+
 	// Persistent state, saved before replying to any RPC.
 	currentTerm int
 	votedFor    int
@@ -145,6 +154,7 @@ func New(me, peers int, p Persister) (*Raft, error) {
 		votedFor:  noVote,
 		log:       []LogEntry{{Term: 0}},
 	}
+	rf.applyCond = sync.NewCond(&rf.mu)
 	rf.rng = rand.New(rand.NewPCG(0, uint64(me)+1))
 	if err := rf.readPersist(p.ReadRaftState()); err != nil {
 		return nil, err
@@ -152,9 +162,13 @@ func New(me, peers int, p Persister) (*Raft, error) {
 	return rf, nil
 }
 
-// Make builds a peer with New and starts its background loop, which runs
-// elections, heartbeats and log replication. Call Kill to stop it.
-func Make(me, peers int, t Transport, p Persister, opts Options) (*Raft, error) {
+// Make builds a peer with New and starts its background loops: one runs
+// elections, heartbeats and log replication, the other sends committed
+// commands on applyCh in log order. applyCh may be nil when nothing needs the
+// commands, as in election tests. Call Kill to stop both.
+func Make(
+	me, peers int, t Transport, p Persister, applyCh chan<- ApplyMsg, opts Options,
+) (*Raft, error) {
 	if opts.ElectionTimeoutMin <= 0 || opts.ElectionTimeoutMax <= opts.ElectionTimeoutMin {
 		return nil, fmt.Errorf("raft: bad election timeout range [%v, %v)",
 			opts.ElectionTimeoutMin, opts.ElectionTimeoutMax)
@@ -172,17 +186,26 @@ func Make(me, peers int, t Transport, p Persister, opts Options) (*Raft, error) 
 	}
 	rf.transport = t
 	rf.opts = opts
+	rf.applyCh = applyCh
 	rf.rng = rand.New(rand.NewPCG(uint64(opts.Seed), uint64(me)+1))
 	rf.mu.Lock()
 	rf.resetElectionTimer()
 	rf.mu.Unlock()
 	go rf.ticker()
+	if applyCh != nil {
+		go rf.applier()
+	}
 	return rf, nil
 }
 
 // Kill stops the peer's background work. A killed peer answers no RPCs. Its
 // persisted state stays, so a test can restart it with Make.
-func (rf *Raft) Kill() { rf.dead.Store(true) }
+func (rf *Raft) Kill() {
+	rf.dead.Store(true)
+	rf.mu.Lock()
+	rf.applyCond.Broadcast()
+	rf.mu.Unlock()
+}
 
 func (rf *Raft) killed() bool { return rf.dead.Load() }
 

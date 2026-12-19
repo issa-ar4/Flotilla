@@ -21,6 +21,7 @@ func (rf *Raft) Start(command any) (index, term int, isLeader bool) {
 	}
 	index = rf.lastLogIndex()
 	rf.matchIndex[rf.me] = index
+	rf.advanceCommit() // a one-peer cluster commits at once
 	rf.replicate()
 	return index, rf.currentTerm, true
 }
@@ -62,6 +63,12 @@ func (rf *Raft) AppendEntries(args AppendEntriesArgs) (AppendEntriesReply, error
 		reply.Success = true
 		if rf.appendNew(args.PrevLogIndex, args.Entries) {
 			changed = true
+		}
+		// Only what this call just confirmed is known to match the leader,
+		// so the follower commits no further than its last new entry. Any
+		// entries after that may be stale ones from an old leader.
+		if last := args.PrevLogIndex + len(args.Entries); args.LeaderCommit > rf.commitIndex {
+			rf.setCommitIndex(min(args.LeaderCommit, last))
 		}
 	}
 	if changed {
@@ -138,6 +145,7 @@ func (rf *Raft) appendArgs(peer int) AppendEntriesArgs {
 		PrevLogIndex: next - 1,
 		PrevLogTerm:  rf.log[next-1].Term,
 		Entries:      append([]LogEntry(nil), rf.log[next:]...),
+		LeaderCommit: rf.commitIndex,
 	}
 }
 
@@ -168,6 +176,7 @@ func (rf *Raft) sendAppendEntries(peer int, args AppendEntriesArgs) {
 			rf.matchIndex[peer] = match
 		}
 		rf.nextIndex[peer] = rf.matchIndex[peer] + 1
+		rf.advanceCommit()
 		return
 	}
 	if rf.nextIndex[peer] != args.PrevLogIndex+1 {
@@ -196,4 +205,66 @@ func (rf *Raft) nextIndexAfterConflict(reply AppendEntriesReply) int {
 		}
 	}
 	return reply.ConflictIndex
+}
+
+// advanceCommit moves the leader's commitIndex to the highest index stored on
+// a majority, but only if that entry is from the current term (§5.4.2 of the
+// Raft paper). An entry from an older term can be on a majority and still be
+// overwritten by a later leader, so it is committed only indirectly, when an
+// entry of the current term after it commits. Callers hold mu and must be
+// leader.
+func (rf *Raft) advanceCommit() {
+	for n := rf.lastLogIndex(); n > rf.commitIndex; n-- {
+		if rf.log[n].Term != rf.currentTerm {
+			// Terms only grow along the log, so nothing earlier is from
+			// the current term either.
+			return
+		}
+		stored := 0
+		for _, match := range rf.matchIndex {
+			if match >= n {
+				stored++
+			}
+		}
+		if 2*stored > rf.peers {
+			rf.setCommitIndex(n)
+			return
+		}
+	}
+}
+
+// setCommitIndex raises commitIndex and wakes the applier. It never lowers it:
+// a stale AppendEntries can carry an older LeaderCommit. Callers hold mu.
+func (rf *Raft) setCommitIndex(index int) {
+	if index > rf.commitIndex {
+		rf.commitIndex = index
+		rf.applyCond.Broadcast()
+	}
+}
+
+// applier sends committed entries on the apply channel in log order. It is
+// the only goroutine that sends there, so the order is guaranteed, and it
+// sends without holding mu, so a slow reader never stalls the peer.
+func (rf *Raft) applier() {
+	for {
+		rf.mu.Lock()
+		for rf.lastApplied >= rf.commitIndex && !rf.killed() {
+			rf.applyCond.Wait()
+		}
+		if rf.killed() {
+			rf.mu.Unlock()
+			return
+		}
+		first := rf.lastApplied + 1
+		entries := append([]LogEntry(nil), rf.log[first:rf.commitIndex+1]...)
+		rf.lastApplied = rf.commitIndex
+		rf.mu.Unlock()
+
+		for i, e := range entries {
+			if rf.killed() {
+				return
+			}
+			rf.applyCh <- ApplyMsg{CommandValid: true, Command: e.Command, CommandIndex: first + i}
+		}
+	}
 }
