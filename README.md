@@ -10,6 +10,7 @@ A fault-tolerant, sharded key-value store in Go. Each replica group agrees on ev
 - Heartbeats: the leader sends empty AppendEntries every 100ms to hold its term. When the leader fails or is cut off, the rest elect a new one in a later term, and a stale leader steps down as soon as it hears a newer term. Tests split the cluster at random and check that no two peers ever lead the same term.
 - Log replication: `Start(command)` on the leader adds an entry and sends it to every follower. A follower checks that its log agrees with the leader's before taking new entries, and a leader backs up a whole term at a time to find where they agree. A follower that was cut off catches up when it returns, and entries a deposed leader never shared are overwritten.
 - Commit and apply: once an entry from the leader's current term is stored on a majority, it is committed, and every peer sends committed commands to its service on the apply channel, in log order. Tests check that all peers apply the same command at every index, that nothing commits without a majority, and that agreement holds when a follower or the leader fails and comes back, under concurrent `Start` calls and on a lossy network.
+- Surviving failures: a peer that crashes comes back from what it saved and catches up, and a leader brings a far-behind or diverged follower in line in one round trip per term of difference instead of one per entry. The hardest test crashes, restarts and partitions peers at random for 40 rounds on a network that drops and delays messages, checking at every step that no two peers ever apply different commands.
 
 The KV service and sharding are not written yet.
 
@@ -26,7 +27,7 @@ golangci-lint run ./...   # optional locally; CI runs it on every push
 
 - [x] 1. Foundations: repo layout, CI, simulated test network, Raft state and RPC types
 - [x] 2. Leader election
-- [ ] 3. Log replication
+- [x] 3. Log replication
 - [ ] 4. Persistence and snapshots
 - [ ] 5. KV service with linearizability tests and read-index reads
 - [ ] 6. Sharding: controller, migration, garbage collection

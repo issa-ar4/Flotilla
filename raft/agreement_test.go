@@ -8,11 +8,11 @@ import (
 	"github.com/issa-ar4/flotilla/labnet"
 )
 
-// applyCh makes peer i's apply channel and a goroutine that records what
-// arrives. It checks the two promises of the apply channel: entries come in
-// order with no gaps, and no two peers ever apply different commands at the
-// same index.
-func (c *cluster) applyCh(i int) chan<- ApplyMsg {
+// applyCh makes the apply channel for instance gen of peer i and a goroutine
+// that records what arrives. It checks the two promises of the apply
+// channel: entries come in order with no gaps, and no two peers ever apply
+// different commands at the same index.
+func (c *cluster) applyCh(i, gen int) chan<- ApplyMsg {
 	ch := make(chan ApplyMsg)
 	go func() {
 		for {
@@ -20,16 +20,19 @@ func (c *cluster) applyCh(i int) chan<- ApplyMsg {
 			case <-c.done:
 				return
 			case m := <-ch:
-				c.record(i, m)
+				c.record(i, gen, m)
 			}
 		}
 	}()
 	return ch
 }
 
-func (c *cluster) record(i int, m ApplyMsg) {
+func (c *cluster) record(i, gen int, m ApplyMsg) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if gen != c.gen[i] {
+		return // from an instance that has since crashed
+	}
 	fail := func(format string, args ...any) {
 		if c.applyErr == "" {
 			c.applyErr = fmt.Sprintf(format, args...)

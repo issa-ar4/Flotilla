@@ -159,6 +159,18 @@ func (rf *Raft) sendAppendEntries(peer int, args AppendEntriesArgs) {
 	if !isReply {
 		return
 	}
+	if retry, again := rf.handleAppendReply(peer, args, reply); again {
+		go rf.sendAppendEntries(peer, retry)
+	}
+}
+
+// handleAppendReply updates the leader's view of peer from a reply to args.
+// When the consistency check failed, it backs nextIndex up and returns the
+// AppendEntries to send next, so the retry goes out at once rather than
+// waiting a heartbeat interval per step back.
+func (rf *Raft) handleAppendReply(
+	peer int, args AppendEntriesArgs, reply AppendEntriesReply,
+) (retry AppendEntriesArgs, again bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	if reply.Term > rf.currentTerm {
@@ -166,10 +178,10 @@ func (rf *Raft) sendAppendEntries(peer int, args AppendEntriesArgs) {
 		rf.becomeFollower(reply.Term)
 		rf.resetElectionTimer()
 		_ = rf.persist() // a failed save only means the term is learned again later
-		return
+		return AppendEntriesArgs{}, false
 	}
 	if rf.role != Leader || rf.currentTerm != args.Term {
-		return // a reply to an RPC from a term this peer no longer leads
+		return AppendEntriesArgs{}, false // a reply from a term this peer no longer leads
 	}
 	if reply.Success {
 		if match := args.PrevLogIndex + len(args.Entries); match > rf.matchIndex[peer] {
@@ -177,16 +189,15 @@ func (rf *Raft) sendAppendEntries(peer int, args AppendEntriesArgs) {
 		}
 		rf.nextIndex[peer] = rf.matchIndex[peer] + 1
 		rf.advanceCommit()
-		return
+		return AppendEntriesArgs{}, false
 	}
 	if rf.nextIndex[peer] != args.PrevLogIndex+1 {
-		return // a stale failure; a newer reply has already moved nextIndex
+		return AppendEntriesArgs{}, false // stale; a newer reply has already moved nextIndex
 	}
 	// The logs disagree at or before PrevLogIndex. Back up, never past the
-	// sentinel and always at least one entry, and try again now rather than
-	// waiting a heartbeat interval per step back.
+	// sentinel and always by at least one entry.
 	rf.nextIndex[peer] = max(1, min(rf.nextIndexAfterConflict(reply), args.PrevLogIndex))
-	go rf.sendAppendEntries(peer, rf.appendArgs(peer))
+	return rf.appendArgs(peer), true
 }
 
 // nextIndexAfterConflict picks where to resume after a failed consistency

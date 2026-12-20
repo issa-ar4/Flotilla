@@ -42,6 +42,12 @@ type cluster struct {
 	applied  [][]any
 	applyErr string
 	done     chan struct{}
+
+	// persisters[i] is what survives peer i crashing; gen[i] counts its
+	// restarts, so a message from a crashed instance's apply channel is
+	// ignored. Both are guarded by mu.
+	persisters []*MemPersister
+	gen        []int
 }
 
 // newCluster registers n nodes on a fresh network. The peers start only
@@ -51,15 +57,10 @@ func newCluster(t *testing.T, n int, cfg labnet.Config) *cluster {
 	c := &cluster{
 		t: t, net: labnet.New(cfg), n: n, peers: make([]*Raft, n),
 		applied: make([][]any, n), done: make(chan struct{}),
+		persisters: make([]*MemPersister, n), gen: make([]int, n),
 	}
 	for i := 0; i < n; i++ {
-		c.net.AddNode(i, func(method string, args any) (any, bool) {
-			rf := c.peer(i)
-			if rf == nil {
-				return nil, false
-			}
-			return rf.HandleRPC(method, args)
-		})
+		c.net.AddNode(i, c.handler(i))
 	}
 	t.Cleanup(func() {
 		for i := 0; i < n; i++ {
@@ -77,6 +78,18 @@ func newCluster(t *testing.T, n int, cfg labnet.Config) *cluster {
 	return c
 }
 
+// handler routes the network's calls for node i to whichever instance of
+// peer i is running, or fails them while it is down.
+func (c *cluster) handler(i int) labnet.Handler {
+	return func(method string, args any) (any, bool) {
+		rf := c.peer(i)
+		if rf == nil {
+			return nil, false
+		}
+		return rf.HandleRPC(method, args)
+	}
+}
+
 func (c *cluster) peer(i int) *Raft {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -86,14 +99,24 @@ func (c *cluster) peer(i int) *Raft {
 func (c *cluster) start() {
 	c.t.Helper()
 	for i := 0; i < c.n; i++ {
-		rf, err := Make(i, c.n, netTransport{c.net, i}, NewMemPersister(), c.applyCh(i), testOptions())
-		if err != nil {
-			c.t.Fatal(err)
-		}
-		c.mu.Lock()
-		c.peers[i] = rf
-		c.mu.Unlock()
+		c.boot(i, NewMemPersister())
 	}
+}
+
+// boot makes peer i from persister p.
+func (c *cluster) boot(i int, p *MemPersister) {
+	c.t.Helper()
+	c.mu.Lock()
+	gen := c.gen[i]
+	c.mu.Unlock()
+	rf, err := Make(i, c.n, netTransport{c.net, i}, p, c.applyCh(i, gen), testOptions())
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.peers[i] = rf
+	c.persisters[i] = p
+	c.mu.Unlock()
 }
 
 // leaders maps each term to the peers that claim to lead it, and fails the
@@ -102,7 +125,11 @@ func (c *cluster) leaders() map[int][]int {
 	c.t.Helper()
 	byTerm := map[int][]int{}
 	for i := 0; i < c.n; i++ {
-		if term, isLeader := c.peer(i).GetState(); isLeader {
+		rf := c.peer(i)
+		if rf == nil {
+			continue // crashed
+		}
+		if term, isLeader := rf.GetState(); isLeader {
 			byTerm[term] = append(byTerm[term], i)
 		}
 	}
