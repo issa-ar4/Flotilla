@@ -11,7 +11,7 @@ Milestones from docs/SPEC.md split into 26 steps, each sized for one run. A run 
 - [x] Step 5 · M3 · AppendEntries with the consistency check, leader replication loop and `Start(command)`
 - [x] Step 6 · M3 · Commit index advance (current-term entries only) and the apply channel; basic agreement tests
 - [x] Step 7 · M3 · Fast backtracking with conflict term and index; agreement tests under crashes, partitions and an unreliable network
-- [ ] Step 8 · M4 · File persister with fsync before replying to RPCs; crash and restart tests
+- [x] Step 8 · M4 · File persister with fsync before replying to RPCs; crash and restart tests
 - [ ] Step 9 · M4 · Snapshots: log compaction with an index offset, InstallSnapshot RPC, size-threshold trigger, tests
 - [ ] Step 10 · M5 · KV server (Get, Put, Append, Delete) on Raft, apply loop, clerk that finds the leader and retries
 - [ ] Step 11 · M5 · Duplicate detection by (clientID, seq), KV state snapshots, leader redirect tests

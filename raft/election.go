@@ -56,7 +56,7 @@ func (rf *Raft) RequestVote(args RequestVoteArgs) (RequestVoteReply, error) {
 		// peer holds off its own election for a while.
 		rf.resetElectionTimer()
 	}
-	if changed {
+	if rf.mustPersist(changed) {
 		// The vote must be on disk before the candidate hears about it, or a
 		// crash and restart could let this peer vote twice in one term.
 		if err := rf.persist(); err != nil {

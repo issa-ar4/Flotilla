@@ -71,7 +71,7 @@ func (rf *Raft) AppendEntries(args AppendEntriesArgs) (AppendEntriesReply, error
 			rf.setCommitIndex(min(args.LeaderCommit, last))
 		}
 	}
-	if changed {
+	if rf.mustPersist(changed) {
 		if err := rf.persist(); err != nil {
 			return AppendEntriesReply{}, err
 		}

@@ -45,9 +45,11 @@ type cluster struct {
 
 	// persisters[i] is what survives peer i crashing; gen[i] counts its
 	// restarts, so a message from a crashed instance's apply channel is
-	// ignored. Both are guarded by mu.
-	persisters []*MemPersister
+	// ignored. Both are guarded by mu. dirs is set for clusters that keep
+	// state in files, one directory per peer.
+	persisters []Persister
 	gen        []int
+	dirs       []string
 }
 
 // newCluster registers n nodes on a fresh network. The peers start only
@@ -57,7 +59,7 @@ func newCluster(t *testing.T, n int, cfg labnet.Config) *cluster {
 	c := &cluster{
 		t: t, net: labnet.New(cfg), n: n, peers: make([]*Raft, n),
 		applied: make([][]any, n), done: make(chan struct{}),
-		persisters: make([]*MemPersister, n), gen: make([]int, n),
+		persisters: make([]Persister, n), gen: make([]int, n),
 	}
 	for i := 0; i < n; i++ {
 		c.net.AddNode(i, c.handler(i))
@@ -99,12 +101,12 @@ func (c *cluster) peer(i int) *Raft {
 func (c *cluster) start() {
 	c.t.Helper()
 	for i := 0; i < c.n; i++ {
-		c.boot(i, NewMemPersister())
+		c.boot(i, c.freshPersister(i))
 	}
 }
 
 // boot makes peer i from persister p.
-func (c *cluster) boot(i int, p *MemPersister) {
+func (c *cluster) boot(i int, p Persister) {
 	c.t.Helper()
 	c.mu.Lock()
 	gen := c.gen[i]

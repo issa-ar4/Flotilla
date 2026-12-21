@@ -22,11 +22,46 @@ func (c *cluster) crash(i int) {
 	c.net.Crash(i)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.persisters[i] = c.persisters[i].Copy()
+	c.persisters[i] = c.afterCrash(i, c.persisters[i])
 	c.peers[i] = nil
 	c.gen[i]++
 	// A restarted peer applies its log again from index 1.
 	c.applied[i] = nil
+}
+
+// freshPersister is the empty persister peer i starts with: in memory, or a
+// file in its own directory for clusters made with newFileCluster.
+func (c *cluster) freshPersister(i int) Persister {
+	c.t.Helper()
+	if c.dirs == nil {
+		return NewMemPersister()
+	}
+	p, err := OpenFilePersister(c.dirs[i])
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return p
+}
+
+// afterCrash returns what a restart of peer i will find. A memory persister
+// is copied so the dead instance can't change it any more; a file persister
+// is closed and its directory opened again, exactly as a new process would.
+// Callers hold mu.
+func (c *cluster) afterCrash(i int, old Persister) Persister {
+	c.t.Helper()
+	switch p := old.(type) {
+	case *MemPersister:
+		return p.Copy()
+	case *FilePersister:
+		_ = p.Close()
+		reopened, err := OpenFilePersister(c.dirs[i])
+		if err != nil {
+			c.t.Fatalf("reopening peer %d's state: %v", i, err)
+		}
+		return reopened
+	}
+	c.t.Fatalf("unknown persister %T", old)
+	return nil
 }
 
 // restart boots peer i again from what it had saved.

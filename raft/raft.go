@@ -123,7 +123,9 @@ type Raft struct {
 	applyCh     chan<- ApplyMsg
 	applyCond   *sync.Cond // signalled when commitIndex moves or the peer is killed
 
-	// Persistent state, saved before replying to any RPC.
+	// Persistent state, saved before replying to any RPC. unsaved is set
+	// while memory holds persistent state that failed to save.
+	unsaved     bool
 	currentTerm int
 	votedFor    int
 	// log[0] is a sentinel holding the term of the last entry covered by a
@@ -229,11 +231,20 @@ func (rf *Raft) persist() error {
 		VotedFor:    rf.votedFor,
 		Log:         rf.log,
 	})
-	if err != nil {
-		return err
+	if err == nil {
+		err = rf.persister.Save(state, rf.persister.ReadSnapshot())
 	}
-	return rf.persister.Save(state, rf.persister.ReadSnapshot())
+	// If the save failed, memory now holds state the disk doesn't. The
+	// next RPC must save before it replies, even if it changes nothing
+	// itself, or it could acknowledge a vote or an entry a crash would lose.
+	rf.unsaved = err != nil
+	return err
 }
+
+// mustPersist reports whether a handler has to save before replying:
+// because it changed persistent state, or because an earlier save failed.
+// Callers hold mu.
+func (rf *Raft) mustPersist(changed bool) bool { return changed || rf.unsaved }
 
 // readPersist restores the persistent fields from saved bytes. Empty input
 // means a fresh peer and leaves the defaults in place.
