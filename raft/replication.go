@@ -49,25 +49,37 @@ func (rf *Raft) AppendEntries(args AppendEntriesArgs) (AppendEntriesReply, error
 	rf.resetElectionTimer()
 
 	reply := AppendEntriesReply{Term: rf.currentTerm}
+	last := args.PrevLogIndex + len(args.Entries)
+	prev, entries := args.PrevLogIndex, args.Entries
+	if prev < rf.snapIndex {
+		// The start of the call is already in this peer's snapshot. Those
+		// entries were committed, so they match the leader's; check from
+		// the snapshot's end instead.
+		skip := min(rf.snapIndex-prev, len(entries))
+		prev, entries = prev+skip, entries[skip:]
+		if prev < rf.snapIndex {
+			prev = rf.snapIndex // every entry sent is in the snapshot
+		}
+	}
 	switch {
-	case args.PrevLogIndex > rf.lastLogIndex():
+	case prev > rf.lastLogIndex():
 		// The follower is missing entries before the new ones.
 		reply.ConflictTerm = -1
-		reply.ConflictIndex = len(rf.log)
-	case rf.log[args.PrevLogIndex].Term != args.PrevLogTerm:
+		reply.ConflictIndex = rf.lastLogIndex() + 1
+	case prev == args.PrevLogIndex && rf.termAt(prev) != args.PrevLogTerm:
 		// The follower has a different entry there. Point the leader at the
 		// start of that term so it can skip the whole term in one go.
-		reply.ConflictTerm = rf.log[args.PrevLogIndex].Term
-		reply.ConflictIndex = rf.firstIndexOfTerm(args.PrevLogIndex)
+		reply.ConflictTerm = rf.termAt(prev)
+		reply.ConflictIndex = rf.firstIndexOfTerm(prev)
 	default:
 		reply.Success = true
-		if rf.appendNew(args.PrevLogIndex, args.Entries) {
+		if rf.appendNew(prev, entries) {
 			changed = true
 		}
 		// Only what this call just confirmed is known to match the leader,
 		// so the follower commits no further than its last new entry. Any
 		// entries after that may be stale ones from an old leader.
-		if last := args.PrevLogIndex + len(args.Entries); args.LeaderCommit > rf.commitIndex {
+		if args.LeaderCommit > rf.commitIndex {
 			rf.setCommitIndex(min(args.LeaderCommit, last))
 		}
 	}
@@ -88,10 +100,10 @@ func (rf *Raft) appendNew(prev int, entries []LogEntry) bool {
 	for i, entry := range entries {
 		index := prev + 1 + i
 		if index <= rf.lastLogIndex() {
-			if rf.log[index].Term == entry.Term {
+			if rf.termAt(index) == entry.Term {
 				continue
 			}
-			rf.log = rf.log[:index]
+			rf.log = rf.log[:index-rf.snapIndex]
 		}
 		rf.log = append(rf.log, entries[i:]...)
 		return true
@@ -100,10 +112,10 @@ func (rf *Raft) appendNew(prev int, entries []LogEntry) bool {
 }
 
 // firstIndexOfTerm walks back from index to the first entry with the same
-// term. Callers hold mu.
+// term that is still in the log. Callers hold mu.
 func (rf *Raft) firstIndexOfTerm(index int) int {
-	term := rf.log[index].Term
-	for index > 1 && rf.log[index-1].Term == term {
+	term := rf.termAt(index)
+	for index > rf.snapIndex+1 && rf.termAt(index-1) == term {
 		index--
 	}
 	return index
@@ -129,22 +141,34 @@ func (rf *Raft) replicate() {
 	rf.nextHeartbeat = time.Now().Add(rf.opts.HeartbeatInterval)
 	for peer := 0; peer < rf.peers; peer++ {
 		if peer != rf.me {
-			go rf.sendAppendEntries(peer, rf.appendArgs(peer))
+			rf.sendTo(peer)
 		}
 	}
 }
 
-// appendArgs builds the AppendEntries for one follower from its nextIndex.
-// The entries are copied, because the leader's log may be cut or extended
-// while the RPC is in flight. Callers hold mu.
+// sendTo starts one RPC to peer: AppendEntries if the leader still has the
+// entry before nextIndex, or the snapshot if that entry has been compacted
+// away. Callers hold mu and must be leader.
+func (rf *Raft) sendTo(peer int) {
+	if rf.nextIndex[peer] <= rf.snapIndex {
+		go rf.sendInstallSnapshot(peer, rf.snapshotArgs())
+		return
+	}
+	go rf.sendAppendEntries(peer, rf.appendArgs(peer))
+}
+
+// appendArgs builds the AppendEntries for one follower from its nextIndex,
+// which must be above snapIndex. The entries are copied, because the
+// leader's log may be cut or compacted while the RPC is in flight. Callers
+// hold mu.
 func (rf *Raft) appendArgs(peer int) AppendEntriesArgs {
 	next := rf.nextIndex[peer]
 	return AppendEntriesArgs{
 		Term:         rf.currentTerm,
 		LeaderID:     rf.me,
 		PrevLogIndex: next - 1,
-		PrevLogTerm:  rf.log[next-1].Term,
-		Entries:      append([]LogEntry(nil), rf.log[next:]...),
+		PrevLogTerm:  rf.termAt(next - 1),
+		Entries:      rf.entriesFrom(next),
 		LeaderCommit: rf.commitIndex,
 	}
 }
@@ -167,7 +191,9 @@ func (rf *Raft) sendAppendEntries(peer int, args AppendEntriesArgs) {
 // handleAppendReply updates the leader's view of peer from a reply to args.
 // When the consistency check failed, it backs nextIndex up and returns the
 // AppendEntries to send next, so the retry goes out at once rather than
-// waiting a heartbeat interval per step back.
+// waiting a heartbeat interval per step back. If backing up reaches entries
+// the leader has compacted away, it sends the snapshot instead and returns
+// no retry.
 func (rf *Raft) handleAppendReply(
 	peer int, args AppendEntriesArgs, reply AppendEntriesReply,
 ) (retry AppendEntriesArgs, again bool) {
@@ -197,6 +223,10 @@ func (rf *Raft) handleAppendReply(
 	// The logs disagree at or before PrevLogIndex. Back up, never past the
 	// sentinel and always by at least one entry.
 	rf.nextIndex[peer] = max(1, min(rf.nextIndexAfterConflict(reply), args.PrevLogIndex))
+	if rf.nextIndex[peer] <= rf.snapIndex {
+		go rf.sendInstallSnapshot(peer, rf.snapshotArgs())
+		return AppendEntriesArgs{}, false
+	}
 	return rf.appendArgs(peer), true
 }
 
@@ -206,11 +236,11 @@ func (rf *Raft) handleAppendReply(
 // follower's whole term. Callers hold mu.
 func (rf *Raft) nextIndexAfterConflict(reply AppendEntriesReply) int {
 	if reply.ConflictTerm >= 0 {
-		for i := rf.lastLogIndex(); i > 0; i-- {
-			if rf.log[i].Term == reply.ConflictTerm {
+		for i := rf.lastLogIndex(); i > rf.snapIndex; i-- {
+			if rf.termAt(i) == reply.ConflictTerm {
 				return i + 1
 			}
-			if rf.log[i].Term < reply.ConflictTerm {
+			if rf.termAt(i) < reply.ConflictTerm {
 				break
 			}
 		}
@@ -226,7 +256,7 @@ func (rf *Raft) nextIndexAfterConflict(reply AppendEntriesReply) int {
 // leader.
 func (rf *Raft) advanceCommit() {
 	for n := rf.lastLogIndex(); n > rf.commitIndex; n-- {
-		if rf.log[n].Term != rf.currentTerm {
+		if rf.termAt(n) != rf.currentTerm {
 			// Terms only grow along the log, so nothing earlier is from
 			// the current term either.
 			return
@@ -253,21 +283,35 @@ func (rf *Raft) setCommitIndex(index int) {
 	}
 }
 
-// applier sends committed entries on the apply channel in log order. It is
-// the only goroutine that sends there, so the order is guaranteed, and it
-// sends without holding mu, so a slow reader never stalls the peer.
+// applier sends committed entries on the apply channel in log order, and a
+// snapshot whenever the service has to load one first. It is the only
+// goroutine that sends there, so the order is guaranteed, and it sends
+// without holding mu, so a slow reader never stalls the peer.
 func (rf *Raft) applier() {
 	for {
 		rf.mu.Lock()
-		for rf.lastApplied >= rf.commitIndex && !rf.killed() {
+		for !rf.pendingSnapshot && rf.lastApplied >= rf.commitIndex && !rf.killed() {
 			rf.applyCond.Wait()
 		}
 		if rf.killed() {
 			rf.mu.Unlock()
 			return
 		}
+		if rf.pendingSnapshot {
+			msg := ApplyMsg{
+				SnapshotValid: true,
+				Snapshot:      clone(rf.snapshot),
+				SnapshotTerm:  rf.termAt(rf.snapIndex),
+				SnapshotIndex: rf.snapIndex,
+			}
+			rf.pendingSnapshot = false
+			rf.lastApplied = rf.snapIndex
+			rf.mu.Unlock()
+			rf.applyCh <- msg
+			continue
+		}
 		first := rf.lastApplied + 1
-		entries := append([]LogEntry(nil), rf.log[first:rf.commitIndex+1]...)
+		entries := append([]LogEntry(nil), rf.log[first-rf.snapIndex:rf.commitIndex-rf.snapIndex+1]...)
 		rf.lastApplied = rf.commitIndex
 		rf.mu.Unlock()
 

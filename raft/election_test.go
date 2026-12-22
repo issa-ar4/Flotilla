@@ -50,6 +50,11 @@ type cluster struct {
 	persisters []Persister
 	gen        []int
 	dirs       []string
+
+	// maxRaftState, when positive, makes each peer's service take a
+	// snapshot once the saved Raft state reaches this many bytes. Set it
+	// before start.
+	maxRaftState int
 }
 
 // newCluster registers n nodes on a fresh network. The peers start only

@@ -115,23 +115,30 @@ type Raft struct {
 	matchIndex []int
 
 	// commitIndex is the highest log index known to be committed, and
-	// lastApplied the highest one sent on the apply channel. Both start at 0
-	// and are not saved: after a restart the peer learns the commit index
-	// from the leader again and re-applies from the start of its log.
+	// lastApplied the highest one sent on the apply channel. Neither is
+	// saved: after a restart both start at the snapshot's index, the
+	// snapshot goes to the service first, and the peer learns the rest of
+	// the commit index from the leader.
 	commitIndex int
 	lastApplied int
 	applyCh     chan<- ApplyMsg
-	applyCond   *sync.Cond // signalled when commitIndex moves or the peer is killed
+	applyCond   *sync.Cond // signalled when commitIndex moves, a snapshot arrives or the peer is killed
+	// pendingSnapshot is set when the service must load snapshot before
+	// any more entries: after a restart, or after InstallSnapshot.
+	pendingSnapshot bool
 
 	// Persistent state, saved before replying to any RPC. unsaved is set
 	// while memory holds persistent state that failed to save.
 	unsaved     bool
 	currentTerm int
 	votedFor    int
-	// log[0] is a sentinel holding the term of the last entry covered by a
-	// snapshot (0 before any snapshot), so log index i lives at log[i].
-	// Snapshots will add an offset in a later step.
-	log []LogEntry
+	// snapIndex is the last log index covered by snapshot (0 before any
+	// snapshot). log[0] is a sentinel holding that entry's term, so log
+	// index i lives at log[i-snapIndex]. Use entry, termAt and the other
+	// helpers rather than indexing log directly.
+	log       []LogEntry
+	snapIndex int
+	snapshot  []byte
 }
 
 // persistentState is the on-disk form of the persistent fields.
@@ -139,6 +146,7 @@ type persistentState struct {
 	CurrentTerm int
 	VotedFor    int
 	Log         []LogEntry
+	SnapIndex   int
 }
 
 // New builds a peer as a follower and loads any state it saved before a
@@ -160,6 +168,13 @@ func New(me, peers int, p Persister) (*Raft, error) {
 	rf.rng = rand.New(rand.NewPCG(0, uint64(me)+1))
 	if err := rf.readPersist(p.ReadRaftState()); err != nil {
 		return nil, err
+	}
+	rf.snapshot = p.ReadSnapshot()
+	if rf.snapIndex > 0 {
+		// Everything the snapshot covers was committed before it was
+		// taken. The service gets the snapshot before any entry.
+		rf.commitIndex = rf.snapIndex
+		rf.pendingSnapshot = true
 	}
 	return rf, nil
 }
@@ -218,11 +233,55 @@ func (rf *Raft) GetState() (term int, isLeader bool) {
 	return rf.currentTerm, rf.role == Leader
 }
 
-// lastLogIndex returns the index of the last log entry. Callers hold mu.
-func (rf *Raft) lastLogIndex() int { return len(rf.log) - 1 }
+// lastLogIndex returns the index of the last log entry, or the snapshot's
+// last index if the log holds nothing after it. Callers hold mu.
+func (rf *Raft) lastLogIndex() int { return rf.snapIndex + len(rf.log) - 1 }
 
 // lastLogTerm returns the term of the last log entry. Callers hold mu.
 func (rf *Raft) lastLogTerm() int { return rf.log[len(rf.log)-1].Term }
+
+// termAt returns the term of log index i, which must be between snapIndex
+// and lastLogIndex. Callers hold mu.
+func (rf *Raft) termAt(i int) int { return rf.log[i-rf.snapIndex].Term }
+
+// entriesFrom copies the entries from index i to the end of the log, so
+// they stay intact if the log is cut or compacted afterwards. i must be
+// above snapIndex. Callers hold mu.
+func (rf *Raft) entriesFrom(i int) []LogEntry {
+	return append([]LogEntry(nil), rf.log[i-rf.snapIndex:]...)
+}
+
+// compactTo drops every entry up to and including index, which must be
+// between snapIndex and lastLogIndex, keeping its term in the sentinel. The
+// kept entries move to a new slice so the old one can be freed. Callers
+// hold mu.
+func (rf *Raft) compactTo(index, term int) {
+	kept := []LogEntry{{Term: term}}
+	if index <= rf.lastLogIndex() {
+		kept = append(kept, rf.log[index-rf.snapIndex+1:]...)
+	}
+	rf.log = kept
+	rf.snapIndex = index
+}
+
+// Snapshot tells Raft that the service has saved its state up to and
+// including index, so the log can forget those entries. The service calls it
+// with an index it has already applied. Older or repeated calls are ignored.
+func (rf *Raft) Snapshot(index int, snapshot []byte) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if index <= rf.snapIndex || index > rf.lastApplied {
+		return
+	}
+	rf.compactTo(index, rf.termAt(index))
+	rf.snapshot = clone(snapshot)
+	// A failed save leaves unsaved set; the next RPC saves before replying.
+	_ = rf.persist()
+}
+
+// RaftStateSize is the size in bytes of the saved Raft state. A service
+// takes a snapshot when it passes its limit, which keeps the log short.
+func (rf *Raft) RaftStateSize() int { return rf.persister.RaftStateSize() }
 
 // persist saves the persistent fields. Callers hold mu.
 func (rf *Raft) persist() error {
@@ -230,9 +289,10 @@ func (rf *Raft) persist() error {
 		CurrentTerm: rf.currentTerm,
 		VotedFor:    rf.votedFor,
 		Log:         rf.log,
+		SnapIndex:   rf.snapIndex,
 	})
 	if err == nil {
-		err = rf.persister.Save(state, rf.persister.ReadSnapshot())
+		err = rf.persister.Save(state, rf.snapshot)
 	}
 	// If the save failed, memory now holds state the disk doesn't. The
 	// next RPC must save before it replies, even if it changes nothing
@@ -256,7 +316,7 @@ func (rf *Raft) readPersist(data []byte) error {
 	if err != nil {
 		return err
 	}
-	rf.currentTerm, rf.votedFor, rf.log = ps.CurrentTerm, ps.VotedFor, ps.Log
+	rf.currentTerm, rf.votedFor, rf.log, rf.snapIndex = ps.CurrentTerm, ps.VotedFor, ps.Log, ps.SnapIndex
 	return nil
 }
 
@@ -277,6 +337,9 @@ func decodeState(data []byte) (persistentState, error) {
 	}
 	if len(ps.Log) == 0 {
 		return ps, errEmptyLog
+	}
+	if ps.SnapIndex < 0 {
+		return ps, fmt.Errorf("raft: saved state has snapshot index %d", ps.SnapIndex)
 	}
 	return ps, nil
 }

@@ -12,6 +12,7 @@ A fault-tolerant, sharded key-value store in Go. Each replica group agrees on ev
 - Commit and apply: once an entry from the leader's current term is stored on a majority, it is committed, and every peer sends committed commands to its service on the apply channel, in log order. Tests check that all peers apply the same command at every index, that nothing commits without a majority, and that agreement holds when a follower or the leader fails and comes back, under concurrent `Start` calls and on a lossy network.
 - Surviving failures: a peer that crashes comes back from what it saved and catches up, and a leader brings a far-behind or diverged follower in line in one round trip per term of difference instead of one per entry. The hardest test crashes, restarts and partitions peers at random for 40 rounds on a network that drops and delays messages, checking at every step that no two peers ever apply different commands.
 - Durable state: `OpenFilePersister(dir)` keeps each server's term, vote and log in a file, written to a temporary file, fsynced, renamed into place and the directory fsynced before `Save` returns. A server never answers a vote or confirms log entries until they are on disk, and if a save fails it saves again before its next answer. A damaged state file is refused rather than treated as empty. Crash tests now run with real files too.
+- Snapshots: the service calls `Snapshot(index, data)` once it has saved its own state up to `index`, and Raft drops those log entries, keeping an offset so log indexes never change. A service checks `RaftStateSize()` after each command and snapshots when it passes a limit, which keeps the saved state near that limit however long the cluster runs. A follower that falls behind what the leader has compacted gets the leader's snapshot with InstallSnapshot, and a restarted peer hands its snapshot to the service before any entry. Tests cover the index arithmetic, stale and conflicting snapshots, a follower cut off for 100 commands, every peer crashing with snapshots on disk, and the chaos test with compaction on.
 
 The KV service and sharding are not written yet.
 
@@ -29,7 +30,7 @@ golangci-lint run ./...   # optional locally; CI runs it on every push
 - [x] 1. Foundations: repo layout, CI, simulated test network, Raft state and RPC types
 - [x] 2. Leader election
 - [x] 3. Log replication
-- [ ] 4. Persistence and snapshots
+- [x] 4. Persistence and snapshots
 - [ ] 5. KV service with linearizability tests and read-index reads
 - [ ] 6. Sharding: controller, migration, garbage collection
 - [ ] 7. Running it for real: gRPC, config, Docker Compose, CLI, metrics, logs

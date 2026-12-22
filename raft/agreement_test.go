@@ -1,6 +1,8 @@
 package raft
 
 import (
+	"bytes"
+	"encoding/gob"
 	"fmt"
 	"testing"
 	"time"
@@ -20,39 +22,91 @@ func (c *cluster) applyCh(i, gen int) chan<- ApplyMsg {
 			case <-c.done:
 				return
 			case m := <-ch:
-				c.record(i, gen, m)
+				if snap := c.record(i, gen, m); snap != nil {
+					snap()
+				}
 			}
 		}
 	}()
 	return ch
 }
 
-func (c *cluster) record(i, gen int, m ApplyMsg) {
+// record checks and stores one message from peer i's apply channel. A
+// snapshot message replaces what the peer has applied with the commands the
+// snapshot holds. When the cluster has a state limit and the peer's saved
+// state has reached it, record returns a function that takes a snapshot; the
+// caller runs it after record has released mu.
+func (c *cluster) record(i, gen int, m ApplyMsg) (snapshot func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if gen != c.gen[i] {
-		return // from an instance that has since crashed
+		return nil // from an instance that has since crashed
 	}
 	fail := func(format string, args ...any) {
 		if c.applyErr == "" {
 			c.applyErr = fmt.Sprintf(format, args...)
 		}
 	}
+	if m.SnapshotValid {
+		cmds, err := decodeCommands(m.Snapshot)
+		switch {
+		case err != nil:
+			fail("peer %d got an unreadable snapshot: %v", i, err)
+		case len(cmds) != m.SnapshotIndex:
+			fail("peer %d got a snapshot of %d commands at index %d", i, len(cmds), m.SnapshotIndex)
+		case m.SnapshotIndex <= len(c.applied[i]):
+			fail("peer %d got a snapshot at index %d after applying %d", i, m.SnapshotIndex, len(c.applied[i]))
+		default:
+			for index, cmd := range cmds {
+				c.checkAgrees(i, index+1, cmd, fail)
+			}
+			c.applied[i] = cmds
+		}
+		return nil
+	}
 	if !m.CommandValid {
 		fail("peer %d applied a message with no command: %+v", i, m)
-		return
+		return nil
 	}
 	if want := len(c.applied[i]) + 1; m.CommandIndex != want {
 		fail("peer %d applied index %d, want %d", i, m.CommandIndex, want)
-		return
+		return nil
 	}
+	c.checkAgrees(i, m.CommandIndex, m.Command, fail)
+	c.applied[i] = append(c.applied[i], m.Command)
+
+	rf := c.peers[i]
+	if c.maxRaftState <= 0 || rf == nil || rf.RaftStateSize() < c.maxRaftState {
+		return nil
+	}
+	index, data := m.CommandIndex, encodeCommands(c.applied[i])
+	return func() { rf.Snapshot(index, data) }
+}
+
+// checkAgrees fails the test if another peer applied a different command at
+// index. Callers hold mu.
+func (c *cluster) checkAgrees(i, index int, cmd any, fail func(string, ...any)) {
 	for j, other := range c.applied {
-		if j != i && len(other) >= m.CommandIndex && other[m.CommandIndex-1] != m.Command {
-			fail("index %d: peer %d applied %v, peer %d applied %v",
-				m.CommandIndex, i, m.Command, j, other[m.CommandIndex-1])
+		if j != i && len(other) >= index && other[index-1] != cmd {
+			fail("index %d: peer %d applied %v, peer %d applied %v", index, i, cmd, j, other[index-1])
 		}
 	}
-	c.applied[i] = append(c.applied[i], m.Command)
+}
+
+// The test service's state is simply every command it has applied, so a
+// snapshot holds that list.
+func encodeCommands(cmds []any) []byte {
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(cmds); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}
+
+func decodeCommands(data []byte) ([]any, error) {
+	var cmds []any
+	err := gob.NewDecoder(bytes.NewReader(data)).Decode(&cmds)
+	return cmds, err
 }
 
 // committed reports how many peers have applied index, and the command there.

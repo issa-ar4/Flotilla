@@ -25,6 +25,13 @@ func (rf *Raft) HandleRPC(method string, args any) (reply any, ok bool) {
 		}
 		r, err := rf.AppendEntries(a)
 		return r, err == nil
+	case MethodInstallSnapshot:
+		a, isSnapshot := args.(InstallSnapshotArgs)
+		if !isSnapshot {
+			return nil, false
+		}
+		r, err := rf.InstallSnapshot(a)
+		return r, err == nil
 	}
 	return nil, false
 }
