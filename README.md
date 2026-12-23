@@ -14,7 +14,9 @@ A fault-tolerant, sharded key-value store in Go. Each replica group agrees on ev
 - Durable state: `OpenFilePersister(dir)` keeps each server's term, vote and log in a file, written to a temporary file, fsynced, renamed into place and the directory fsynced before `Save` returns. A server never answers a vote or confirms log entries until they are on disk, and if a save fails it saves again before its next answer. A damaged state file is refused rather than treated as empty. Crash tests now run with real files too.
 - Snapshots: the service calls `Snapshot(index, data)` once it has saved its own state up to `index`, and Raft drops those log entries, keeping an offset so log indexes never change. A service checks `RaftStateSize()` after each command and snapshots when it passes a limit, which keeps the saved state near that limit however long the cluster runs. A follower that falls behind what the leader has compacted gets the leader's snapshot with InstallSnapshot, and a restarted peer hands its snapshot to the service before any entry. Tests cover the index arithmetic, stale and conflicting snapshots, a follower cut off for 100 commands, every peer crashing with snapshots on disk, and the chaos test with compaction on.
 
-The KV service and sharding are not written yet.
+- `kv/`: the key-value store on top of Raft, with Get, Put, Append and Delete. A server puts each request in the Raft log, reads included, and answers once its entry has been applied; an apply loop runs committed operations against the map in log order on every replica. If the server isn't leader, loses leadership or the entry doesn't commit within a second, it says so, and the `Clerk` tries the next server, remembering whichever last answered as leader. Tests cover all four operations, a clerk that starts at the wrong server, every replica ending with the same data, concurrent clients, a cut-off leader, a minority that must not answer, every server crashing and coming back, and a lossy network.
+
+Retried requests can still be applied twice; duplicate detection comes next. Sharding is not written yet.
 
 ## Running the tests
 

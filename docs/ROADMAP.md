@@ -13,7 +13,7 @@ Milestones from docs/SPEC.md split into 26 steps, each sized for one run. A run 
 - [x] Step 7 · M3 · Fast backtracking with conflict term and index; agreement tests under crashes, partitions and an unreliable network
 - [x] Step 8 · M4 · File persister with fsync before replying to RPCs; crash and restart tests
 - [x] Step 9 · M4 · Snapshots: log compaction with an index offset, InstallSnapshot RPC, size-threshold trigger, tests
-- [ ] Step 10 · M5 · KV server (Get, Put, Append, Delete) on Raft, apply loop, clerk that finds the leader and retries
+- [x] Step 10 · M5 · KV server (Get, Put, Append, Delete) on Raft, apply loop, clerk that finds the leader and retries
 - [ ] Step 11 · M5 · Duplicate detection by (clientID, seq), KV state snapshots, leader redirect tests
 - [ ] Step 12 · M5 · Linearizability tests with porcupine under partitions and crashes
 - [ ] Step 13 · M5 · Read-index reads; safety tradeoff written up in docs/design.md
