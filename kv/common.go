@@ -37,9 +37,11 @@ const (
 )
 
 // Op is one client request as it travels through the Raft log. ClientID and
-// Seq name it uniquely: the server uses them to tell whether the entry that
-// committed at the index it was waiting on is its own request or one from a
-// later leader.
+// Seq name it uniquely across retries. Servers use them to drop a write they
+// have already applied, and to tell whether the entry that committed at the
+// index a request was waiting on is that request or one from a later leader.
+// A clerk's sequence numbers go up by one per request, and it sends one
+// request at a time.
 type Op struct {
 	Kind     Kind
 	Key      string
@@ -53,10 +55,13 @@ type CommandArgs struct {
 	Op Op
 }
 
-// CommandReply answers a CommandArgs. Value is set for a Get.
+// CommandReply answers a CommandArgs. Value is set for a Get. With
+// ErrWrongLeader, Leader is the server this one believes is leader, or -1,
+// so the clerk can go straight there.
 type CommandReply struct {
-	Err   Err
-	Value string
+	Err    Err
+	Value  string
+	Leader int
 }
 
 // MethodCommand is the RPC method name for client requests.

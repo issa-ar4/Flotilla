@@ -105,6 +105,7 @@ type Raft struct {
 	rng       *rand.Rand
 
 	role             Role
+	leader           int // the peer this one last heard from as leader of currentTerm, or -1
 	electionDeadline time.Time
 	nextHeartbeat    time.Time
 
@@ -162,6 +163,7 @@ func New(me, peers int, p Persister) (*Raft, error) {
 		opts:      DefaultOptions(),
 		role:      Follower,
 		votedFor:  noVote,
+		leader:    -1,
 		log:       []LogEntry{{Term: 0}},
 	}
 	rf.applyCond = sync.NewCond(&rf.mu)
@@ -231,6 +233,15 @@ func (rf *Raft) GetState() (term int, isLeader bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	return rf.currentTerm, rf.role == Leader
+}
+
+// Leader returns the peer this one believes leads the current term, or -1 if
+// it doesn't know. It is a hint for redirecting clients, not a guarantee:
+// that peer may already have been replaced.
+func (rf *Raft) Leader() int {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.leader
 }
 
 // lastLogIndex returns the index of the last log entry, or the snapshot's

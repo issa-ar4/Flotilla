@@ -18,6 +18,7 @@ func (rf *Raft) InstallSnapshot(args InstallSnapshotArgs) (InstallSnapshotReply,
 		changed = true
 	}
 	rf.role = Follower
+	rf.leader = args.LeaderID
 	rf.resetElectionTimer()
 
 	// A snapshot that covers nothing past what this peer has committed tells

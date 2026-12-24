@@ -16,7 +16,9 @@ A fault-tolerant, sharded key-value store in Go. Each replica group agrees on ev
 
 - `kv/`: the key-value store on top of Raft, with Get, Put, Append and Delete. A server puts each request in the Raft log, reads included, and answers once its entry has been applied; an apply loop runs committed operations against the map in log order on every replica. If the server isn't leader, loses leadership or the entry doesn't commit within a second, it says so, and the `Clerk` tries the next server, remembering whichever last answered as leader. Tests cover all four operations, a clerk that starts at the wrong server, every replica ending with the same data, concurrent clients, a cut-off leader, a minority that must not answer, every server crashing and coming back, and a lossy network.
 
-Retried requests can still be applied twice; duplicate detection comes next. Sharding is not written yet.
+- Exactly-once writes, snapshots and redirects: every request carries the clerk's ID and a sequence number, and each server remembers the highest sequence number it has applied per clerk, so a retried write that already committed is skipped instead of applied twice. Servers snapshot the map together with that table once the saved Raft state reaches a size limit, and a restarted or far-behind server loads the snapshot before the entries after it. A server that isn't leader names the one it believes is, and the clerk goes straight there. Tests append from four clerks on a network that drops 15% of messages and check every append lands exactly once in order, crash every server after many snapshots, replay a very old request after a restart, and check a clerk reaches the leader from a follower in two calls.
+
+Linearizability checking and sharding are not written yet.
 
 ## Running the tests
 

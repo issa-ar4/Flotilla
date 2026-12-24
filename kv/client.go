@@ -11,9 +11,10 @@ import (
 type Caller func(server int, method string, args any) (reply any, ok bool)
 
 // Clerk is a client of the replicated store. It remembers which server last
-// answered as leader and starts there, and on a wrong-leader answer, a
-// timeout or a lost message it moves on to the next server, round and round
-// until one commits the request. A Clerk sends one request at a time.
+// answered as leader and starts there. A server that isn't leader names the
+// one it believes is, and the clerk goes there next; on a timeout, a lost
+// message or no hint it moves on to the next server, round and round until
+// one commits the request. A Clerk sends one request at a time.
 type Clerk struct {
 	call     Caller
 	servers  int
@@ -68,6 +69,11 @@ func (c *Clerk) do(op Op) string {
 					return reply.Value
 				case ErrNoKey:
 					return ""
+				case ErrWrongLeader:
+					if h := reply.Leader; h >= 0 && h < c.servers && h != c.leader {
+						c.leader = h
+						continue
+					}
 				}
 			}
 		}

@@ -46,6 +46,7 @@ func (rf *Raft) AppendEntries(args AppendEntriesArgs) (AppendEntriesReply, error
 	// Same term: there is a legitimate leader, so a candidate in this term
 	// has lost. Its vote stays recorded, since it was cast in this term.
 	rf.role = Follower
+	rf.leader = args.LeaderID
 	rf.resetElectionTimer()
 
 	reply := AppendEntriesReply{Term: rf.currentTerm}

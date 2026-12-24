@@ -89,6 +89,7 @@ func (rf *Raft) becomeFollower(term int) {
 	rf.currentTerm = term
 	rf.votedFor = noVote
 	rf.role = Follower
+	rf.leader = -1
 }
 
 // resetElectionTimer picks a fresh random timeout. Randomness is what stops
@@ -123,6 +124,7 @@ func (rf *Raft) ticker() {
 func (rf *Raft) startElection() {
 	rf.currentTerm++
 	rf.role = Candidate
+	rf.leader = -1
 	rf.votedFor = rf.me
 	rf.resetElectionTimer()
 	if err := rf.persist(); err != nil {
@@ -183,6 +185,7 @@ func (rf *Raft) askForVote(peer int, args RequestVoteArgs, votes *int) {
 // Callers hold mu.
 func (rf *Raft) becomeLeader() {
 	rf.role = Leader
+	rf.leader = rf.me
 	rf.initLeaderState()
 	rf.replicate()
 }

@@ -1,6 +1,8 @@
 package kv
 
 import (
+	"bytes"
+	"encoding/gob"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,23 +32,44 @@ type Server struct {
 	dead          atomic.Bool
 	CommitTimeout time.Duration
 
-	mu          sync.Mutex
-	data        map[string]string
+	// maxRaftState is the saved Raft state size, in bytes, at which the
+	// server snapshots its map; 0 or less never snapshots.
+	maxRaftState int
+
+	mu   sync.Mutex
+	data map[string]string
+	// lastSeq is the highest sequence number applied for each client. A
+	// write whose sequence number is at or below it is a retry of something
+	// already applied, and is skipped.
+	lastSeq     map[int64]int64
 	waiting     map[int]chan result // log index -> the request waiting on it
 	lastApplied int
 }
 
+// snapshotState is what a snapshot holds: the map and the duplicate table.
+// The table has to be in it, or a retry of a request that the snapshot
+// already covers would be applied a second time after a restart.
+type snapshotState struct {
+	Data    map[string]string
+	LastSeq map[int64]int64
+}
+
 // StartServer starts a Raft peer from persister and a server on top of it.
-// Committed operations in the persisted log are applied again from the
-// start, which rebuilds the map exactly as it was before a restart.
+// A restarted server first loads its last snapshot, which Raft hands over
+// before any entry, then applies the committed entries after it, which
+// rebuilds the map and the duplicate table exactly as they were. Once the
+// saved Raft state reaches maxRaftState bytes the server snapshots, so the
+// log stays short; 0 turns snapshots off.
 func StartServer(
-	me, peers int, t raft.Transport, p raft.Persister, opts raft.Options,
+	me, peers int, t raft.Transport, p raft.Persister, opts raft.Options, maxRaftState int,
 ) (*Server, error) {
 	s := &Server{
 		applyCh:       make(chan raft.ApplyMsg),
 		done:          make(chan struct{}),
 		CommitTimeout: DefaultCommitTimeout,
+		maxRaftState:  maxRaftState,
 		data:          map[string]string{},
+		lastSeq:       map[int64]int64{},
 		waiting:       map[int]chan result{},
 	}
 	rf, err := raft.Make(me, peers, t, p, s.applyCh, opts)
@@ -81,7 +104,7 @@ func (s *Server) HandleRPC(method string, args any) (any, bool) {
 func (s *Server) Command(args CommandArgs) CommandReply {
 	index, term, isLeader := s.rf.Start(args.Op)
 	if !isLeader {
-		return CommandReply{Err: ErrWrongLeader}
+		return s.wrongLeader()
 	}
 	ch := make(chan result, 1)
 	s.mu.Lock()
@@ -110,59 +133,126 @@ func (s *Server) Command(args CommandArgs) CommandReply {
 	for {
 		select {
 		case r := <-ch:
-			if r.op.ClientID != args.Op.ClientID || r.op.Seq != args.Op.Seq {
-				// Another leader's entry took this index: ours is gone.
-				return CommandReply{Err: ErrWrongLeader}
+			if r.err == ErrWrongLeader || r.op.ClientID != args.Op.ClientID || r.op.Seq != args.Op.Seq {
+				// Another leader's entry took this index, or a snapshot
+				// replaced it before its result was known. The clerk retries,
+				// and the duplicate table makes a retry safe either way.
+				return s.wrongLeader()
 			}
-			return CommandReply{Err: r.err, Value: r.value}
+			return CommandReply{Err: r.err, Value: r.value, Leader: -1}
 		case <-check.C:
 			if now, leader := s.rf.GetState(); now != term || !leader {
-				return CommandReply{Err: ErrWrongLeader}
+				return s.wrongLeader()
 			}
 		case <-deadline.C:
-			return CommandReply{Err: ErrTimeout}
+			return CommandReply{Err: ErrTimeout, Leader: -1}
 		case <-s.done:
-			return CommandReply{Err: ErrWrongLeader}
+			return CommandReply{Err: ErrWrongLeader, Leader: -1}
 		}
 	}
 }
 
-// applier applies committed operations in log order and wakes the request
-// waiting on each one.
+// wrongLeader answers a request this server can't commit, pointing at the
+// leader if it knows one other than itself.
+func (s *Server) wrongLeader() CommandReply {
+	return CommandReply{Err: ErrWrongLeader, Leader: s.rf.Leader()}
+}
+
+// applier applies committed operations and snapshots in log order and
+// wakes the request waiting on each one.
 func (s *Server) applier() {
 	for {
 		select {
 		case <-s.done:
 			return
 		case m := <-s.applyCh:
-			if !m.CommandValid {
-				// Snapshots arrive in a later step; this server never
-				// takes one, so none can come back.
-				continue
+			switch {
+			case m.SnapshotValid:
+				s.installSnapshot(m.Snapshot, m.SnapshotIndex)
+			case m.CommandValid:
+				if op, ok := m.Command.(Op); ok {
+					s.applyCommand(op, m.CommandIndex)
+				}
 			}
-			op, ok := m.Command.(Op)
-			if !ok {
-				continue
-			}
-			s.mu.Lock()
-			if m.CommandIndex <= s.lastApplied {
-				s.mu.Unlock()
-				continue
-			}
-			s.lastApplied = m.CommandIndex
-			r := s.apply(op)
-			if ch, ok := s.waiting[m.CommandIndex]; ok {
-				ch <- r
-				delete(s.waiting, m.CommandIndex)
-			}
-			s.mu.Unlock()
 		}
 	}
 }
 
-// apply runs one operation against the map. Callers hold mu.
+func (s *Server) applyCommand(op Op, index int) {
+	s.mu.Lock()
+	if index <= s.lastApplied {
+		s.mu.Unlock()
+		return
+	}
+	s.lastApplied = index
+	r := s.apply(op)
+	if ch, ok := s.waiting[index]; ok {
+		ch <- r
+		delete(s.waiting, index)
+	}
+	var snapshot []byte
+	if s.maxRaftState > 0 && s.rf.RaftStateSize() >= s.maxRaftState {
+		snapshot = s.encodeSnapshot()
+	}
+	s.mu.Unlock()
+	if snapshot != nil {
+		s.rf.Snapshot(index, snapshot)
+	}
+}
+
+// installSnapshot replaces the map and the duplicate table with a
+// snapshot's, if it is newer than what has been applied. Requests waiting
+// on entries the snapshot covers can't learn their results, so they are
+// told to retry.
+func (s *Server) installSnapshot(data []byte, index int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index <= s.lastApplied {
+		return
+	}
+	var st snapshotState
+	if len(data) > 0 {
+		if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&st); err != nil {
+			// Raft only hands over snapshots this server wrote and checked
+			// on disk; one that doesn't decode means the code is wrong.
+			panic("kv: unreadable snapshot: " + err.Error())
+		}
+	}
+	s.data, s.lastSeq = st.Data, st.LastSeq
+	if s.data == nil {
+		s.data = map[string]string{}
+	}
+	if s.lastSeq == nil {
+		s.lastSeq = map[int64]int64{}
+	}
+	s.lastApplied = index
+	for i, ch := range s.waiting {
+		if i <= index {
+			ch <- result{err: ErrWrongLeader}
+			delete(s.waiting, i)
+		}
+	}
+}
+
+// encodeSnapshot serialises the map and the duplicate table. Callers hold mu.
+func (s *Server) encodeSnapshot() []byte {
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(snapshotState{Data: s.data, LastSeq: s.lastSeq}); err != nil {
+		panic("kv: encoding snapshot: " + err.Error())
+	}
+	return buf.Bytes()
+}
+
+// apply runs one operation against the map, unless it is a retry of a write
+// already applied. A repeated Get just reads again. Callers hold mu.
 func (s *Server) apply(op Op) result {
 	r := result{op: op, err: OK}
+	if op.Kind != Get && op.Seq <= s.lastSeq[op.ClientID] {
+		return r
+	}
+	if op.Seq > s.lastSeq[op.ClientID] {
+		s.lastSeq[op.ClientID] = op.Seq
+	}
 	switch op.Kind {
 	case Get:
 		v, ok := s.data[op.Key]

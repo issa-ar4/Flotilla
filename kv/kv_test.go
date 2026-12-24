@@ -40,14 +40,23 @@ type group struct {
 	servers    []*Server
 	persisters []*raft.MemPersister
 	clients    int
+	// maxRaftState is passed to every server; set it with newGroupSnapshots.
+	maxRaftState int
 }
 
 const clientBase = 100
 
 func newGroup(t *testing.T, n int, cfg labnet.Config) *group {
 	t.Helper()
+	return newGroupSnapshots(t, n, cfg, 0)
+}
+
+// newGroupSnapshots starts servers that snapshot once their saved Raft
+// state reaches maxRaftState bytes.
+func newGroupSnapshots(t *testing.T, n int, cfg labnet.Config, maxRaftState int) *group {
+	t.Helper()
 	g := &group{
-		t: t, net: labnet.New(cfg), n: n,
+		t: t, net: labnet.New(cfg), n: n, maxRaftState: maxRaftState,
 		servers: make([]*Server, n), persisters: make([]*raft.MemPersister, n),
 	}
 	for i := 0; i < n; i++ {
@@ -86,7 +95,7 @@ func (g *group) boot(i int) {
 	g.mu.Lock()
 	p := g.persisters[i]
 	g.mu.Unlock()
-	s, err := StartServer(i, g.n, transport{g.net, i}, p, testOptions())
+	s, err := StartServer(i, g.n, transport{g.net, i}, p, testOptions(), g.maxRaftState)
 	if err != nil {
 		g.t.Fatal(err)
 	}
