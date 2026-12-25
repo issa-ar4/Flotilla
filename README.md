@@ -18,7 +18,9 @@ A fault-tolerant, sharded key-value store in Go. Each replica group agrees on ev
 
 - Exactly-once writes, snapshots and redirects: every request carries the clerk's ID and a sequence number, and each server remembers the highest sequence number it has applied per clerk, so a retried write that already committed is skipped instead of applied twice. Servers snapshot the map together with that table once the saved Raft state reaches a size limit, and a restarted or far-behind server loads the snapshot before the entries after it. A server that isn't leader names the one it believes is, and the clerk goes straight there. Tests append from four clerks on a network that drops 15% of messages and check every append lands exactly once in order, crash every server after many snapshots, replay a very old request after a restart, and check a clerk reaches the leader from a follower in two calls.
 
-Linearizability checking and sharding are not written yet.
+- Linearizability tests: five clients issue random Gets, Puts and Appends on three keys while the cluster runs over a lossy network, is split into random partitions (clients included), has servers crashed and restarted, or all of these at once with snapshots on. Every operation is recorded with when it was called and when it returned, and [porcupine](https://github.com/anishathalye/porcupine) searches for an order that one in-memory map could have produced while respecting real time. A history of several hundred operations per test has to pass. A separate test feeds the checker a stale read and a doubled append to show it does reject them.
+
+Read-index reads and sharding are not written yet.
 
 ## Running the tests
 
