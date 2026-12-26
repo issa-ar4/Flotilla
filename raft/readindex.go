@@ -32,7 +32,7 @@ var (
 //
 // The cost is one heartbeat round trip, with no log entry and no disk
 // write. term is the term the leadership was confirmed in.
-func (rf *Raft) ReadIndex() (index, term int, err error) {
+func (rf *Raft) ReadIndex() (int, int, error) {
 	rf.mu.Lock()
 	if rf.role != Leader || rf.killed() {
 		rf.mu.Unlock()
@@ -42,7 +42,9 @@ func (rf *Raft) ReadIndex() (index, term int, err error) {
 		rf.mu.Unlock()
 		return 0, 0, ErrNoCurrentTermCommit
 	}
-	index, term = rf.commitIndex, rf.currentTerm
+	// Locals, not named results: the probe goroutines below read term and
+	// can outlive this call.
+	index, term := rf.commitIndex, rf.currentTerm
 	type probe struct {
 		peer int
 		args AppendEntriesArgs

@@ -243,8 +243,12 @@ func TestSnapshotsSurviveCrashes(t *testing.T) {
 			for i := 0; i < 3; i++ {
 				c.restart(i)
 			}
-			if index := c.one(61, 3, 10*time.Second); index != 61 {
-				t.Fatalf("command after restart at index %d, want 61", index)
+			// After a full restart the first leader can lose its term before
+			// the command commits, and one() then submits it again, so it can
+			// land after an earlier copy of itself. What matters is that it
+			// comes after all 60 entries from before the crash.
+			if index := c.one(61, 3, 10*time.Second); index < 61 {
+				t.Fatalf("command after restart at index %d, want 61 or later", index)
 			}
 			for i := 0; i < 3; i++ {
 				if snapIndexOf(c.peer(i)) == 0 {
