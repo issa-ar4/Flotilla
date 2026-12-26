@@ -42,6 +42,7 @@ type group struct {
 	clients    int
 	// maxRaftState is passed to every server; set it with newGroupSnapshots.
 	maxRaftState int
+	reads        ReadMode
 }
 
 const clientBase = 100
@@ -74,6 +75,19 @@ func newGroupSnapshots(t *testing.T, n int, cfg labnet.Config, maxRaftState int)
 	return g
 }
 
+// setReads switches how every server, and every one restarted later,
+// answers Get. Call it before any client sends a request.
+func (g *group) setReads(m ReadMode) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.reads = m
+	for _, s := range g.servers {
+		if s != nil {
+			s.Reads = m
+		}
+	}
+}
+
 func (g *group) handler(i int) labnet.Handler {
 	return func(method string, args any) (any, bool) {
 		s := g.server(i)
@@ -100,6 +114,7 @@ func (g *group) boot(i int) {
 		g.t.Fatal(err)
 	}
 	g.mu.Lock()
+	s.Reads = g.reads
 	g.servers[i] = s
 	g.mu.Unlock()
 }

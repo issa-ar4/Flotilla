@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"encoding/gob"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,19 @@ import (
 // DefaultCommitTimeout is how long a server waits for a request to commit
 // before telling the clerk to try elsewhere.
 const DefaultCommitTimeout = time.Second
+
+// ReadMode is how a server answers Get.
+type ReadMode int
+
+const (
+	// ReadIndex serves Get from the leader's map once a heartbeat round has
+	// confirmed it is still leader and it has applied everything committed
+	// when the read arrived. No log entry, no disk write. The default.
+	ReadIndex ReadMode = iota
+	// ReadThroughLog puts every Get in the Raft log like a write. Slower,
+	// and the simplest to reason about.
+	ReadThroughLog
+)
 
 // result is what applying the entry at one log index produced.
 type result struct {
@@ -31,6 +45,8 @@ type Server struct {
 	done          chan struct{}
 	dead          atomic.Bool
 	CommitTimeout time.Duration
+	// Reads picks how Get is served; change it only before requests arrive.
+	Reads ReadMode
 
 	// maxRaftState is the saved Raft state size, in bytes, at which the
 	// server snapshots its map; 0 or less never snapshots.
@@ -44,6 +60,7 @@ type Server struct {
 	lastSeq     map[int64]int64
 	waiting     map[int]chan result // log index -> the request waiting on it
 	lastApplied int
+	applied     *sync.Cond // broadcast whenever lastApplied moves, and on Kill
 }
 
 // snapshotState is what a snapshot holds: the map and the duplicate table.
@@ -72,6 +89,7 @@ func StartServer(
 		lastSeq:       map[int64]int64{},
 		waiting:       map[int]chan result{},
 	}
+	s.applied = sync.NewCond(&s.mu)
 	rf, err := raft.Make(me, peers, t, p, s.applyCh, opts)
 	if err != nil {
 		return nil, err
@@ -98,10 +116,57 @@ func (s *Server) HandleRPC(method string, args any) (any, bool) {
 	return nil, false
 }
 
-// Command puts op in the Raft log and waits until it is applied, or until
+// Command runs one client request. Writes, and reads when Reads is
+// ReadThroughLog, go through the log; other reads use the read index.
+func (s *Server) Command(args CommandArgs) CommandReply {
+	if args.Op.Kind == Get && s.Reads == ReadIndex {
+		return s.read(args.Op)
+	}
+	return s.throughLog(args)
+}
+
+// read serves a Get without a log entry. If the leader hasn't committed an
+// entry of its own term yet, it can't vouch for its commitIndex, so the read
+// goes through the log instead, which commits such an entry on the way.
+func (s *Server) read(op Op) CommandReply {
+	index, _, err := s.rf.ReadIndex()
+	switch {
+	case errors.Is(err, raft.ErrNoCurrentTermCommit):
+		return s.throughLog(CommandArgs{Op: op})
+	case err != nil:
+		// Not leader, or not confirmed: perhaps cut off from the majority.
+		// Either way the clerk should try elsewhere.
+		return s.wrongLeader()
+	}
+	deadline := time.Now().Add(s.CommitTimeout)
+	wake := time.AfterFunc(s.CommitTimeout, func() {
+		s.mu.Lock()
+		s.applied.Broadcast()
+		s.mu.Unlock()
+	})
+	defer wake.Stop()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.lastApplied < index {
+		if s.dead.Load() {
+			return CommandReply{Err: ErrWrongLeader, Leader: -1}
+		}
+		if time.Now().After(deadline) {
+			return CommandReply{Err: ErrTimeout, Leader: -1}
+		}
+		s.applied.Wait()
+	}
+	v, ok := s.data[op.Key]
+	if !ok {
+		return CommandReply{Err: ErrNoKey, Leader: -1}
+	}
+	return CommandReply{Err: OK, Value: v, Leader: -1}
+}
+
+// throughLog puts op in the Raft log and waits until it is applied, or until
 // it is clear it won't be: this server isn't leader, loses leadership, or
 // the entry doesn't commit within CommitTimeout.
-func (s *Server) Command(args CommandArgs) CommandReply {
+func (s *Server) throughLog(args CommandArgs) CommandReply {
 	index, term, isLeader := s.rf.Start(args.Op)
 	if !isLeader {
 		return s.wrongLeader()
@@ -185,6 +250,7 @@ func (s *Server) applyCommand(op Op, index int) {
 		return
 	}
 	s.lastApplied = index
+	s.applied.Broadcast()
 	r := s.apply(op)
 	if ch, ok := s.waiting[index]; ok {
 		ch <- r
@@ -226,6 +292,7 @@ func (s *Server) installSnapshot(data []byte, index int) {
 		s.lastSeq = map[int64]int64{}
 	}
 	s.lastApplied = index
+	s.applied.Broadcast()
 	for i, ch := range s.waiting {
 		if i <= index {
 			ch <- result{err: ErrWrongLeader}
@@ -278,6 +345,9 @@ func (s *Server) Kill() {
 	}
 	s.rf.Kill()
 	close(s.done)
+	s.mu.Lock()
+	s.applied.Broadcast()
+	s.mu.Unlock()
 }
 
 // Raft is the server's Raft peer, for tests and status pages.

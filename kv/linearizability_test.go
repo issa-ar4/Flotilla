@@ -275,3 +275,9 @@ func TestLinearizableUnderEverythingWithSnapshots(t *testing.T) {
 	}, 2000)
 	runHistory(t, g, 5, 5*time.Second, chaos{partitions: true, crashes: true}, 5)
 }
+
+func TestLinearizableUnderPartitionsReadingThroughTheLog(t *testing.T) {
+	g := newGroup(t, 5, labnet.Config{Reliable: true, FailDelay: 5 * time.Millisecond})
+	g.setReads(ReadThroughLog)
+	runHistory(t, g, 5, 4*time.Second, chaos{partitions: true}, 6)
+}
