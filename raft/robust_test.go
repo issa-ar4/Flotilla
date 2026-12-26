@@ -226,8 +226,8 @@ func TestStateSurvivesCrashOfEveryPeer(t *testing.T) {
 	}
 	// The log survived, so the next command lands after it, and each
 	// restarted peer applies the old entries again in order.
-	if index := c.one(13, 3, 10*time.Second); index != 3 {
-		t.Fatalf("command after restart at index %d, want 3", index)
+	if index := c.one(13, 3, 10*time.Second); index < 3 {
+		t.Fatalf("command after restart at index %d, want 3 or later", index)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -253,8 +253,8 @@ func TestCrashLeaderThenFollower(t *testing.T) {
 	c.crash(follower)
 	c.one(4, 2, 5*time.Second)
 	c.restart(follower)
-	if index := c.one(5, 3, 10*time.Second); index != 5 {
-		t.Fatalf("last command at index %d, want 5", index)
+	if index := c.one(5, 3, 10*time.Second); index < 5 {
+		t.Fatalf("last command at index %d, want 5 or later", index)
 	}
 }
 

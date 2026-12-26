@@ -250,8 +250,11 @@ func TestFileStateSurvivesCrashOfEveryPeer(t *testing.T) {
 			t.Fatalf("peer %d restarted at term %d, had %d", i, term, terms[i])
 		}
 	}
-	if index := c.one(40, 3, 10*time.Second); index != 4 {
-		t.Fatalf("command after restart at index %d, want 4", index)
+	// one() resubmits if a leader loses its term first, so a later copy of
+	// the command can be the one that counts; it must still come after the
+	// three entries from before the crash.
+	if index := c.one(40, 3, 10*time.Second); index < 4 {
+		t.Fatalf("command after restart at index %d, want 4 or later", index)
 	}
 }
 
@@ -274,7 +277,7 @@ func TestFileStateUnderRepeatedCrashes(t *testing.T) {
 			c.restart(v)
 		}
 	}
-	if got := c.one("done", 5, 15*time.Second); got != want+1 {
-		t.Fatalf("final command at index %d, want %d", got, want+1)
+	if got := c.one("done", 5, 15*time.Second); got <= want {
+		t.Fatalf("final command at index %d, want after %d", got, want)
 	}
 }
