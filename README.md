@@ -22,7 +22,9 @@ A fault-tolerant, sharded key-value store in Go. Each replica group agrees on ev
 
 - Read-index reads: a Get skips the log. The leader notes its commit index, confirms with one round of heartbeats that a majority still follows it, waits until it has applied up to that index, and answers from its map. That costs one network round trip instead of a log entry, replication and a disk write. A leader that hasn't yet committed an entry of its own term sends the read through the log instead. Tests check that 50 reads leave the saved Raft state unchanged, that a leader cut off with one client never returns the value the majority has since overwritten, and the linearizability tests now run with read-index reads (plus one run reading through the log). Why this is safe, and what it costs compared with leases, is in [docs/design.md](docs/design.md).
 
-Sharding is not written yet.
+- `shardctrler/`: the shard controller, a Raft-replicated service that maps each of 16 shards to a replica group and keeps every configuration it has ever made, numbered. Join adds groups, Leave removes them and Move puts one shard on one group; Query returns any past configuration or the latest. Join and Leave rebalance so group sizes differ by at most one while moving as few shards as possible, since each move means copying data between groups. Tests check the fewest-moves property against an independent lower bound over 2,000 random changes, that a join only takes shards for the new group and a leave only moves the leaving group's shards, that every replica builds the same history from map-ordered input, and that the service keeps working through crashed and cut-off leaders, a full restart, lost replies and a minority partition.
+
+Replica groups that serve only their own shards and hand shards to each other are not written yet.
 
 ## Running the tests
 

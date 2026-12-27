@@ -17,7 +17,7 @@ Milestones from docs/SPEC.md split into 26 steps, each sized for one run. A run 
 - [x] Step 11 · M5 · Duplicate detection by (clientID, seq), KV state snapshots, leader redirect tests
 - [x] Step 12 · M5 · Linearizability tests with porcupine under partitions and crashes
 - [x] Step 13 · M5 · Read-index reads; safety tradeoff written up in docs/design.md
-- [ ] Step 14 · M6 · Shard controller: Join, Leave, Move, Query and minimal-move rebalancing, with tests
+- [x] Step 14 · M6 · Shard controller: Join, Leave, Move, Query and minimal-move rebalancing, with tests
 - [ ] Step 15 · M6 · shardkv: ownership checks and config polling
 - [ ] Step 16 · M6 · shardkv: shard migration between groups
 - [ ] Step 17 · M6 · shardkv: garbage collection of shards no longer owned; reconfiguration-during-failure tests
