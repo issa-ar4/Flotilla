@@ -6,7 +6,9 @@
 // its group's Raft log, so all replicas of a group switch configurations at
 // the same point in the order of operations. A group moves through the
 // configurations one at a time, never skipping one, and only once every
-// shard it was gaining or losing in the current one has settled. Client
+// shard it gained in the current one has arrived. A shard it loses is frozen
+// as of that configuration, and the group that gains it pulls the frozen
+// copy, with the duplicate table, and installs it through its own log. Client
 // requests carry their key, and a group checks that it serves the key's
 // shard both before putting the request in its log and again when the
 // request is applied, because a configuration change may have committed in
@@ -37,6 +39,9 @@ const (
 	// server in the same group, as for the unsharded store.
 	ErrWrongLeader = Err("ErrWrongLeader")
 	ErrTimeout     = Err("ErrTimeout")
+	// ErrNotReady answers a pull from a group that hasn't yet reached the
+	// configuration the puller asks about. The puller tries again later.
+	ErrNotReady = Err("ErrNotReady")
 )
 
 // Kind is what a client operation does.
@@ -65,6 +70,32 @@ type Op struct {
 type ConfigChange struct {
 	Config shardctrler.Config
 }
+
+// InsertShards is the log entry that installs shards pulled from their old
+// owner, for configuration ConfigNum.
+type InsertShards struct {
+	ConfigNum int
+	Shards    map[int]map[string]string
+	LastSeq   map[int64]int64
+}
+
+// PullArgs asks a group for the shards it gave away in configuration
+// ConfigNum.
+type PullArgs struct {
+	ConfigNum int
+	Shards    []int
+}
+
+// PullReply carries copies of the shards and the duplicate table frozen with
+// them.
+type PullReply struct {
+	Err     Err
+	Shards  map[int]map[string]string
+	LastSeq map[int64]int64
+}
+
+// MethodPull is the RPC method name for shard pulls between groups.
+const MethodPull = "ShardKV.Pull"
 
 // CommandArgs carries one operation to a server.
 type CommandArgs struct {
@@ -95,4 +126,5 @@ func Key2Shard(key string) int {
 func init() {
 	gob.Register(Op{})
 	gob.Register(ConfigChange{})
+	gob.Register(InsertShards{})
 }

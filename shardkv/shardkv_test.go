@@ -168,7 +168,7 @@ func (c *cluster) boot(gid, i int) {
 		GID: gid, Me: i, Peers: groupSize,
 		Transport: groupTransport{c.net, gid, i}, Persister: p, Raft: testOptions(),
 		MaxRaftState: c.maxRaftState,
-		Controllers:  nCtrlers, CallController: c.callerFrom(id),
+		Controllers:  nCtrlers, CallController: c.callerFrom(id), Dial: c.dialFrom(id),
 		PollInterval: 50 * time.Millisecond,
 	})
 	if err != nil {
@@ -243,6 +243,42 @@ func (c *cluster) ask(gid, i int, op Op) Err {
 		c.t.Fatalf("server %d of group %d didn't answer", i, gid)
 	}
 	return raw.(CommandReply).Err
+}
+
+// waitServing waits until every live server of group gid serves shard.
+func (c *cluster) waitServing(gid, shard int) {
+	c.t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		all := true
+		for i := 0; i < groupSize; i++ {
+			if s := c.server(nodeID(gid, i)); s != nil && s.Status().States[shard] != Serving {
+				all = false
+			}
+		}
+		if all {
+			return
+		}
+	}
+	c.t.Fatalf("shard %d never arrived at group %d", shard, gid)
+}
+
+// askLeader sends op to each server of a group until one commits it.
+func (c *cluster) askLeader(gid int, op Op) Err {
+	c.t.Helper()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); {
+		for i := 0; i < groupSize; i++ {
+			raw, ok := c.net.Call(clientBase-1, nodeID(gid, i), MethodCommand, CommandArgs{Op: op})
+			if !ok {
+				continue
+			}
+			if err := raw.(CommandReply).Err; err != ErrWrongLeader && err != ErrTimeout {
+				return err
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	c.t.Fatalf("group %d never committed %+v", gid, op)
+	return ""
 }
 
 // within fails the test if f doesn't return in time, so a request that
@@ -324,18 +360,13 @@ func TestGroupsFollowEveryConfigInOrder(t *testing.T) {
 	}
 	c.waitForConfig(5, 100, 101)
 
-	// Group 102 joins and takes shards from both. Without shard migration
-	// (the next step) its Incoming shards never arrive, so nobody may
-	// serve the moved shards and nobody may go past config 6.
+	// Group 102 joins and takes shards from both, and one more no-op Move
+	// follows. Every group gets through both configurations, which means
+	// every moved shard arrived, and each moved shard is Serving at its new
+	// owner and Outgoing at its old one until the next configuration.
 	c.join(102)
-	c.admin.Move(0, c.admin.Query(-1).Shards[0])
+	six := c.admin.Query(-1)
 	c.waitForConfig(6, 100, 101, 102)
-	time.Sleep(500 * time.Millisecond)
-	if !c.allAt(6, 100, 101, 102) {
-		t.Fatal("a group went past config 6 with shards still moving")
-	}
-
-	six := c.admin.Query(6)
 	moved := 0
 	for shard := 0; shard < shardctrler.NShards; shard++ {
 		was, now := first.Shards[shard], six.Shards[shard]
@@ -343,30 +374,177 @@ func TestGroupsFollowEveryConfigInOrder(t *testing.T) {
 			continue
 		}
 		moved++
-		for _, gid := range []int{was, now} {
-			if err := c.ask(gid, 0, Op{Kind: Get, Key: keyFor(shard), ClientID: 2, Seq: 1}); err != ErrWrongGroup {
-				t.Fatalf("group %d answered %v for shard %d while it moves from %d to %d", gid, err, shard, was, now)
-			}
-		}
+		c.waitServing(now, shard)
 		if st := c.server(nodeID(was, 0)).Status().States[shard]; st != Outgoing {
 			t.Fatalf("shard %d at the group losing it: %v, want Outgoing", shard, st)
 		}
-		if st := c.server(nodeID(now, 0)).Status().States[shard]; st != Incoming {
-			t.Fatalf("shard %d at the group gaining it: %v, want Incoming", shard, st)
+		if err := c.ask(was, 0, Op{Kind: Get, Key: keyFor(shard), ClientID: 2, Seq: 1}); err != ErrWrongGroup {
+			t.Fatalf("group %d answered %v for shard %d after giving it to %d", was, err, shard, now)
 		}
 	}
 	if moved == 0 {
 		t.Fatal("joining a third group moved no shards")
 	}
-	// Shards that stayed put are still served.
-	ck := c.clerk()
-	within(t, 10*time.Second, "requests to unmoved shards", func() {
+	c.admin.Move(0, six.Shards[0])
+	c.waitForConfig(7, 100, 101, 102)
+}
+
+// fill writes one key per shard and returns what each should hold.
+func fill(t *testing.T, ck *Clerk, tag string) map[string]string {
+	t.Helper()
+	want := map[string]string{}
+	within(t, 20*time.Second, "writes", func() {
 		for shard := 0; shard < shardctrler.NShards; shard++ {
-			if first.Shards[shard] == six.Shards[shard] {
-				ck.Put(keyFor(shard), "still here")
+			k := keyFor(shard)
+			ck.Put(k, tag+fmt.Sprint(shard))
+			want[k] = tag + fmt.Sprint(shard)
+		}
+	})
+	return want
+}
+
+func check(t *testing.T, ck *Clerk, want map[string]string) {
+	t.Helper()
+	within(t, 30*time.Second, "reads", func() {
+		for k, v := range want {
+			if got := ck.Get(k); got != v {
+				t.Errorf("Get(%q) = %q, want %q", k, got, v)
 			}
 		}
 	})
+}
+
+func TestDataFollowsShardsThroughJoinsAndLeaves(t *testing.T) {
+	c := newCluster(t, 0)
+	c.join(100)
+	ck := c.clerk()
+	want := fill(t, ck, "a")
+
+	c.join(101)
+	check(t, ck, want)
+	c.join(102)
+	check(t, ck, want)
+	for k := range want {
+		ck.Append(k, "+")
+		want[k] += "+"
+	}
+	if err := c.admin.Leave([]int{100}); err != shardctrler.OK {
+		t.Fatal(err)
+	}
+	c.waitForConfig(4, 101, 102)
+	check(t, ck, want)
+
+	// Group 100 holds no shard now and the others have pulled everything
+	// from it, so the store keeps working with all of 100's servers down.
+	for i := 0; i < groupSize; i++ {
+		c.crash(100, i)
+	}
+	check(t, ck, want)
+	for shard, gid := range c.admin.Query(-1).Shards {
+		if gid == 100 {
+			t.Fatalf("shard %d still on the group that left", shard)
+		}
+	}
+}
+
+func TestShardMovesAwayAndComesBack(t *testing.T) {
+	c := newCluster(t, 0)
+	c.join(100, 101)
+	ck := c.clerk()
+	want := fill(t, ck, "b")
+	first := c.admin.Query(-1)
+	shard := 0
+	home, away := first.Shards[shard], 201-first.Shards[shard]
+	for round := 0; round < 3; round++ {
+		c.admin.Move(shard, away)
+		ck.Append(keyFor(shard), "x")
+		want[keyFor(shard)] += "x"
+		c.admin.Move(shard, home)
+		ck.Append(keyFor(shard), "y")
+		want[keyFor(shard)] += "y"
+	}
+	check(t, ck, want)
+}
+
+// Each clerk appends its own numbered values to its own key while groups
+// join and leave. Every append must land exactly once, in order, which
+// fails if a shard is served by two groups at once, if a write is lost in
+// a move, or if a retry after a move is applied again.
+func TestConcurrentAppendsDuringReconfiguration(t *testing.T) {
+	c := newCluster(t, 1000)
+	c.join(100)
+	const clients, appends = 5, 30
+	var wg sync.WaitGroup
+	keys := make([]string, clients)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("client-%d", i)
+	}
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ck := c.clerk()
+			for n := 0; n < appends; n++ {
+				ck.Append(keys[i], fmt.Sprintf("[%d]", n))
+			}
+		}(i)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	changes := []func(){
+		func() { c.join(101) },
+		func() { c.join(102) },
+		func() { c.admin.Leave([]int{100}) },
+		func() { c.join(100) },
+		func() { c.admin.Leave([]int{101}) },
+	}
+	for _, change := range changes {
+		change()
+		time.Sleep(150 * time.Millisecond)
+	}
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("appends didn't finish")
+	}
+	ck := c.clerk()
+	within(t, 20*time.Second, "reads", func() {
+		for _, k := range keys {
+			var w string
+			for n := 0; n < appends; n++ {
+				w += fmt.Sprintf("[%d]", n)
+			}
+			if got := ck.Get(k); got != w {
+				t.Errorf("%s = %q\nwant %q", k, got, w)
+			}
+		}
+	})
+}
+
+// A write retried after its shard moves must not be applied twice: the
+// duplicate table travels with the shard.
+func TestRetryAfterAMoveIsNotAppliedTwice(t *testing.T) {
+	c := newCluster(t, 0)
+	c.net.AddNode(clientBase-1, nil)
+	c.join(100, 101)
+	ck := c.clerk()
+	key := keyFor(0)
+	ck.Put(key, "a")
+	from := c.admin.Query(-1).Shards[0]
+	to := 201 - from
+	op := Op{Kind: Append, Key: key, Value: "b", ClientID: 4242, Seq: 1}
+	if err := c.askLeader(from, op); err != OK {
+		t.Fatalf("first append: %v", err)
+	}
+	c.admin.Move(0, to)
+	c.waitForConfig(c.admin.Query(-1).Num, 100, 101)
+	c.waitServing(to, 0)
+	if err := c.askLeader(to, op); err != OK {
+		t.Fatalf("retried append at the new owner: %v", err)
+	}
+	if got := ck.Get(key); got != "ab" {
+		t.Fatalf("value %q, want the append applied once", got)
+	}
 }
 
 func TestRestartedGroupKeepsConfigAndData(t *testing.T) {

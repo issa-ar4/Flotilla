@@ -31,8 +31,11 @@ type Options struct {
 	// sends one RPC to controller i.
 	Controllers    int
 	CallController shardctrler.Caller
+	// Dial reaches a server of another group by the name the configuration
+	// lists, to pull shards from it.
+	Dial Dialer
 	// PollInterval is how often the leader asks the controller for the
-	// next configuration.
+	// next configuration, and tries to pull shards that haven't arrived.
 	PollInterval time.Duration
 }
 
@@ -44,6 +47,7 @@ type Server struct {
 	done          chan struct{}
 	dead          atomic.Bool
 	ctrler        *shardctrler.Clerk // used only by the poller goroutine
+	dial          Dialer
 	pollInterval  time.Duration
 	maxRaftState  int
 	CommitTimeout time.Duration
@@ -66,6 +70,7 @@ func StartServer(o Options) (*Server, error) {
 		applyCh:       make(chan raft.ApplyMsg),
 		done:          make(chan struct{}),
 		ctrler:        shardctrler.MakeClerk(o.Controllers, o.CallController),
+		dial:          o.Dial,
 		pollInterval:  o.PollInterval,
 		maxRaftState:  o.MaxRaftState,
 		CommitTimeout: DefaultCommitTimeout,
@@ -80,6 +85,7 @@ func StartServer(o Options) (*Server, error) {
 	s.rf = rf
 	go s.applier()
 	go s.poller()
+	go s.puller()
 	return s, nil
 }
 
@@ -92,12 +98,83 @@ func (s *Server) HandleRPC(method string, args any) (any, bool) {
 	if strings.HasPrefix(method, "Raft.") {
 		return s.rf.HandleRPC(method, args)
 	}
-	if method == MethodCommand {
+	switch method {
+	case MethodCommand:
 		if a, ok := args.(CommandArgs); ok {
 			return s.Command(a), true
 		}
+	case MethodPull:
+		if a, ok := args.(PullArgs); ok {
+			return s.Pull(a), true
+		}
 	}
 	return nil, false
+}
+
+// Pull answers another group asking for the shards this group gave away in
+// configuration args.ConfigNum. Any replica may answer, leader or not: a
+// handoff is frozen when its configuration is applied and never changes,
+// so every replica that has applied the configuration holds the same copy,
+// and one that hasn't answers ErrNotReady.
+func (s *Server) Pull(args PullArgs) PullReply {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	shards, seqs, err := s.m.handoff(args.ConfigNum, args.Shards)
+	return PullReply{Err: err, Shards: shards, LastSeq: seqs}
+}
+
+// puller fetches shards that became this group's in the current
+// configuration from the groups that held them, whenever this server is
+// leader, and puts what it gets in the log. Every replica installs the
+// shards at the same point among the requests, and the shards are served
+// from then on. Each source group is asked on its own goroutine, so one
+// that is down doesn't hold up shards coming from the others.
+func (s *Server) puller() {
+	tick := time.NewTicker(s.pollInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-tick.C:
+		}
+		if _, leader := s.rf.GetState(); !leader {
+			continue
+		}
+		s.mu.Lock()
+		num := s.m.Config.Num
+		wanted := s.m.incoming()
+		servers := map[int][]string{}
+		for gid := range wanted {
+			servers[gid] = append([]string(nil), s.m.Prev.Groups[gid]...)
+		}
+		s.mu.Unlock()
+		var wg sync.WaitGroup
+		for gid, shards := range wanted {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.pullFrom(servers[gid], num, shards)
+			}()
+		}
+		wg.Wait()
+	}
+}
+
+// pullFrom asks each server of one group in turn until one hands over the
+// shards, then proposes them to this group's log.
+func (s *Server) pullFrom(servers []string, num int, shards []int) {
+	args := PullArgs{ConfigNum: num, Shards: shards}
+	for _, name := range servers {
+		if s.dead.Load() {
+			return
+		}
+		raw, ok := s.dial(name, MethodPull, args)
+		if reply, isReply := raw.(PullReply); ok && isReply && reply.Err == OK {
+			s.rf.Start(InsertShards{ConfigNum: num, Shards: reply.Shards, LastSeq: reply.LastSeq})
+			return
+		}
+	}
 }
 
 // Command runs one client request. A request for a shard this group
@@ -287,6 +364,8 @@ func (s *Server) applyEntry(cmd any, index int) {
 		}
 	case ConfigChange:
 		s.m.applyConfig(e.Config)
+	case InsertShards:
+		s.m.applyInsert(e)
 	}
 	var snapshot []byte
 	if s.maxRaftState > 0 && s.rf.RaftStateSize() >= s.maxRaftState {

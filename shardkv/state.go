@@ -22,8 +22,9 @@ const (
 	// refused until the data arrives (shard migration).
 	Incoming
 	// Outgoing: the shard went to another group in the current
-	// configuration. This group no longer serves it, and keeps its data
-	// until the new owner has a copy and it can be deleted.
+	// configuration. This group no longer serves it. Its data was frozen in
+	// a handoff for the new owner to pull, and doesn't hold the group back
+	// from moving on.
 	Outgoing
 )
 
@@ -63,6 +64,20 @@ type machine struct {
 	// LastSeq is the highest sequence number applied for each client. A
 	// write at or below it is a retry and is skipped.
 	LastSeq map[int64]int64
+	// Handoffs holds, for each configuration number, the shards this group
+	// gave away in that configuration, as they stood when it took effect.
+	// The new owners pull from here. Nothing removes them yet.
+	Handoffs map[int]Handoff
+}
+
+// Handoff is the data of the shards a group gave away in one configuration,
+// frozen when that configuration was applied, with the duplicate table as
+// it stood then. A frozen copy never changes, so every replica that has
+// applied the configuration holds the same one and any of them can answer
+// a pull.
+type Handoff struct {
+	Shards  map[int]map[string]string
+	LastSeq map[int64]int64
 }
 
 func newMachine(gid int) *machine {
@@ -82,6 +97,20 @@ func (m *machine) fill() {
 	if m.LastSeq == nil {
 		m.LastSeq = map[int64]int64{}
 	}
+	if m.Handoffs == nil {
+		m.Handoffs = map[int]Handoff{}
+	}
+	for num, h := range m.Handoffs {
+		if h.LastSeq == nil {
+			h.LastSeq = map[int64]int64{}
+		}
+		for shard, kv := range h.Shards {
+			if kv == nil {
+				h.Shards[shard] = map[string]string{}
+			}
+		}
+		m.Handoffs[num] = h
+	}
 	if m.Config.Groups == nil {
 		m.Config.Groups = map[int][]string{}
 	}
@@ -90,11 +119,13 @@ func (m *machine) fill() {
 	}
 }
 
-// settled reports whether every shard has finished moving in the current
-// configuration, which is when the group may take the next one.
+// settled reports whether every shard this group gained in the current
+// configuration has arrived, which is when the group may take the next one.
+// Shards it lost don't count: their data is frozen in a handoff, which stays
+// pullable whatever configuration the group moves on to.
 func (m *machine) settled() bool {
 	for _, st := range m.States {
-		if st == Incoming || st == Outgoing {
+		if st == Incoming {
 			return false
 		}
 	}
@@ -150,11 +181,13 @@ func (m *machine) applyOp(op Op) result {
 // Each shard's new state follows from who held it before and who holds it
 // now. A shard coming from "no group" (gid 0), as every shard does in the
 // first configuration, has no data anywhere yet, so the group serves it at
-// once, empty.
+// once, empty. A shard leaving the group has its data moved into the
+// configuration's handoff, and the group keeps an empty map in its place.
 func (m *machine) applyConfig(cfg shardctrler.Config) bool {
 	if cfg.Num != m.Config.Num+1 || !m.settled() {
 		return false
 	}
+	var leaving map[int]map[string]string
 	for shard := range m.States {
 		was, now := m.Config.Shards[shard], cfg.Shards[shard]
 		switch {
@@ -164,12 +197,100 @@ func (m *machine) applyConfig(cfg shardctrler.Config) bool {
 			m.States[shard] = Incoming
 		case was == m.gid:
 			m.States[shard] = Outgoing
+			if leaving == nil {
+				leaving = map[int]map[string]string{}
+			}
+			leaving[shard] = m.Data[shard]
+			m.Data[shard] = map[string]string{}
 		default:
 			m.States[shard] = NotOwned
 		}
 	}
+	if leaving != nil {
+		m.Handoffs[cfg.Num] = Handoff{Shards: leaving, LastSeq: copySeqs(m.LastSeq)}
+	}
 	m.Prev, m.Config = m.Config, cfg.Copy()
 	return true
+}
+
+// handoff returns copies of shards this group gave away in configuration
+// num, and the duplicate table frozen with them. It answers ErrNotReady if
+// the group hasn't reached that configuration yet, or doesn't hold one of
+// the shards for it.
+func (m *machine) handoff(num int, shards []int) (map[int]map[string]string, map[int64]int64, Err) {
+	if m.Config.Num < num {
+		return nil, nil, ErrNotReady
+	}
+	h, ok := m.Handoffs[num]
+	if !ok {
+		return nil, nil, ErrNotReady
+	}
+	out := make(map[int]map[string]string, len(shards))
+	for _, shard := range shards {
+		kv, ok := h.Shards[shard]
+		if !ok {
+			return nil, nil, ErrNotReady
+		}
+		out[shard] = copyKV(kv)
+	}
+	return out, copySeqs(h.LastSeq), OK
+}
+
+// applyInsert installs pulled shards. It applies only to the configuration
+// the pull was made for, and only to shards still waiting for their data,
+// so a duplicate or late entry changes nothing. The duplicate table takes
+// the higher sequence number for each client: a write that the old owner
+// applied must not be applied again here when the clerk retries it.
+func (m *machine) applyInsert(ins InsertShards) bool {
+	if ins.ConfigNum != m.Config.Num {
+		return false
+	}
+	changed := false
+	for shard, kv := range ins.Shards {
+		if shard < 0 || shard >= len(m.States) || m.States[shard] != Incoming {
+			continue
+		}
+		m.Data[shard] = copyKV(kv)
+		m.States[shard] = Serving
+		changed = true
+	}
+	if changed {
+		for client, seq := range ins.LastSeq {
+			if seq > m.LastSeq[client] {
+				m.LastSeq[client] = seq
+			}
+		}
+	}
+	return changed
+}
+
+// incoming lists the shards still waiting for data, grouped by the group
+// that held them in the previous configuration, with that group's servers.
+func (m *machine) incoming() map[int][]int {
+	out := map[int][]int{}
+	for shard, st := range m.States {
+		if st == Incoming {
+			gid := m.Prev.Shards[shard]
+			out[gid] = append(out[gid], shard)
+		}
+	}
+	return out
+}
+
+func copyKV(kv map[string]string) map[string]string {
+	out := make(map[string]string, len(kv))
+	for k, v := range kv {
+		out[k] = v
+	}
+	return out
+}
+
+func copySeqs(seqs map[int64]int64) map[int64]int64 {
+	out := make(map[int64]int64, len(seqs))
+	for c, s := range seqs {
+		out[c] = s
+	}
+	return out
 }
 
 // encode serialises the replicated state for a snapshot. The duplicate

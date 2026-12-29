@@ -160,13 +160,92 @@ func TestRequestsForUnservedShardsChangeNothing(t *testing.T) {
 	}
 }
 
+func TestLeavingShardsAreFrozenAndDontHoldTheGroupBack(t *testing.T) {
+	m := newMachine(100)
+	m.applyConfig(config(1, split(100, 101)))
+	k0 := keyFor(0)
+	m.applyOp(Op{Kind: Put, Key: k0, Value: "v", ClientID: 3, Seq: 4})
+	moved := split(100, 101)
+	moved[0] = 101
+	m.applyConfig(config(2, moved))
+	if m.States[0] != Outgoing || len(m.Data[0]) != 0 {
+		t.Fatalf("shard 0 after leaving: %v with %d keys", m.States[0], len(m.Data[0]))
+	}
+	if !m.applyConfig(config(3, moved)) {
+		t.Fatal("an Outgoing shard held the group back")
+	}
+	// The frozen copy is still there for configuration 2, whatever the
+	// group does next, and a pull gets a copy, not the stored map.
+	got, seqs, err := m.handoff(2, []int{0})
+	if err != OK || got[0][k0] != "v" || seqs[3] != 4 {
+		t.Fatalf("handoff(2) = %v %v %v", got, seqs, err)
+	}
+	got[0][k0] = "changed"
+	if again, _, _ := m.handoff(2, []int{0}); again[0][k0] != "v" {
+		t.Fatal("a pulled copy shares memory with the handoff")
+	}
+	if _, _, err := m.handoff(4, []int{0}); err != ErrNotReady {
+		t.Fatalf("pull for a configuration not reached: %v", err)
+	}
+	if _, _, err := m.handoff(2, []int{1}); err != ErrNotReady {
+		t.Fatalf("pull for a shard not handed over: %v", err)
+	}
+}
+
+func TestInsertInstallsOnlyWaitingShardsOfTheCurrentConfig(t *testing.T) {
+	m := newMachine(100)
+	m.applyConfig(config(1, split(100, 101)))
+	m.LastSeq[9] = 2
+	moved := split(100, 101)
+	moved[8], moved[9] = 100, 100
+	m.applyConfig(config(2, moved))
+	k8 := keyFor(8)
+	pulled := map[int]map[string]string{8: {k8: "from 101"}, 1: {"x": "y"}}
+
+	if m.applyInsert(InsertShards{ConfigNum: 1, Shards: pulled}) {
+		t.Fatal("an insert for an old configuration was applied")
+	}
+	if !m.applyInsert(InsertShards{ConfigNum: 2, Shards: pulled, LastSeq: map[int64]int64{7: 5, 9: 1}}) {
+		t.Fatal("insert refused")
+	}
+	if m.States[8] != Serving || m.Data[8][k8] != "from 101" {
+		t.Fatalf("shard 8: %v %v", m.States[8], m.Data[8])
+	}
+	if m.States[9] != Incoming || m.settled() {
+		t.Fatalf("shard 9 should still wait: %v", m.States[9])
+	}
+	if _, ok := m.Data[1]["x"]; ok {
+		t.Fatal("an insert overwrote a shard that was already Serving")
+	}
+	if m.LastSeq[7] != 5 || m.LastSeq[9] != 2 {
+		t.Fatalf("duplicate table %v: want the higher number for each client", m.LastSeq)
+	}
+	// The inserted map is the group's own: changing the entry changes nothing.
+	pulled[8][k8] = "changed"
+	if m.Data[8][k8] != "from 101" {
+		t.Fatal("installed data shares memory with the log entry")
+	}
+	// A retry of a write the old owner applied is a duplicate here.
+	m.applyOp(Op{Kind: Append, Key: k8, Value: "again", ClientID: 7, Seq: 5})
+	if m.Data[8][k8] != "from 101" {
+		t.Fatal("a write applied at the old owner was applied again after the move")
+	}
+	if m.applyInsert(InsertShards{ConfigNum: 2, Shards: map[int]map[string]string{8: {k8: "late"}}}) {
+		t.Fatal("a second insert of the same shard was applied")
+	}
+	m.applyInsert(InsertShards{ConfigNum: 2, Shards: map[int]map[string]string{9: {}}})
+	if !m.settled() {
+		t.Fatal("not settled once both shards arrived")
+	}
+}
+
 func TestSnapshotRoundTrip(t *testing.T) {
 	m := newMachine(100)
 	m.applyConfig(config(1, split(100, 101)))
-	moved := split(100, 101)
-	moved[8] = 100
-	m.applyConfig(config(2, moved))
 	m.applyOp(Op{Kind: Put, Key: keyFor(3), Value: "v", ClientID: 5, Seq: 9})
+	moved := split(100, 101)
+	moved[8], moved[3] = 100, 101
+	m.applyConfig(config(2, moved))
 
 	got, err := decodeMachine(100, m.encode())
 	if err != nil {
@@ -174,6 +253,9 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, m) {
 		t.Fatalf("decoded\n%+v\nwant\n%+v", got, m)
+	}
+	if h, _, err := got.handoff(2, []int{3}); err != OK || h[3][keyFor(3)] != "v" {
+		t.Fatalf("handoff after a restart: %v %v", h, err)
 	}
 	// Empty maps come back as maps, not nil, so applying into them works.
 	got.applyOp(Op{Kind: Put, Key: keyFor(4), Value: "w", ClientID: 5, Seq: 10})
